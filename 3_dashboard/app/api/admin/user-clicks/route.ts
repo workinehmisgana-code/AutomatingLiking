@@ -3,7 +3,7 @@ import { headers } from 'next/headers'
 import { auth } from '@/lib/auth'
 import { getAdminGenreScope } from '@/lib/adminGenre'
 import { isAdminEmail, productsFilterFor } from '@/lib/config'
-import { getUserClicks, removeAllUserClicks } from '@/lib/db'
+import { getUserClicks, getUserLinkPace, removeAllUserClicks, LINK_PACE_BREAK_MS } from '@/lib/db'
 
 export const dynamic = 'force-dynamic'
 
@@ -19,7 +19,9 @@ export async function GET(req: NextRequest) {
   try {
     // The switch's genre only (every product in All).
     const clicks = await getUserClicks(userId, productsFilterFor(await getAdminGenreScope()))
-    return NextResponse.json({ clicks })
+    // Daily average time between consecutive links (lib/db recordLinkPace).
+    const pace = await getUserLinkPace(userId).catch(() => [])
+    return NextResponse.json({ clicks, pace, paceBreakMin: LINK_PACE_BREAK_MS / 60_000 })
   } catch (e) {
     return NextResponse.json({ error: String(e) }, { status: 500 })
   }

@@ -430,6 +430,10 @@ DEFAULTS = {
     # COMMENT BY HAND (comment_assist.py): you post every comment yourself; the
     # window opens the account on the genre's links and hands you each comment.
     "assist": {
+        # The accounts to open, comma-separated; each gets its own window and its
+        # own share of the links. `profile` is the one-account setting from
+        # before, still read when `profiles` is empty.
+        "profiles": "",
         "profile": "",
         "genre": "humanizer",
         "count": 10,
@@ -1966,11 +1970,32 @@ def build_liker(s: dict) -> tuple[str, list[str], Path]:
     return build_liker_for(s, names[0], names)
 
 
+def assist_profiles(s: dict) -> list[str]:
+    """The accounts ticked for Comment by hand, deduped, in order."""
+    seen: list[str] = []
+    raw = str(s.get("profiles", "") or "") or str(s.get("profile", "") or "")
+    for part in raw.replace("\n", ",").split(","):
+        name = part.strip()
+        if name and name not in seen:
+            seen.append(name)
+    if not seen:
+        raise ValueError("Tick at least one account to comment with.")
+    return seen
+
+
 def build_assist(s: dict) -> tuple[str, list[str], Path]:
-    """Comment by hand: one account, a genre's links, a comment ready to paste."""
-    profile = str(s.get("profile", "")).strip()
-    if not profile:
-        raise ValueError("Pick the account to comment with.")
+    """The first account's run, for the generic paths (health check etc.)."""
+    names = assist_profiles(s)
+    return build_assist_for(s, names[0], 0, len(names))
+
+
+def build_assist_for(s: dict, profile: str, slot: int, slots: int) -> tuple[str, list[str], Path]:
+    """Comment by hand: one account, its share of a genre's links, a comment ready to paste.
+
+    With several accounts each run asks the dashboard for the same list and
+    keeps every `slots`-th link from position `slot`, so no two accounts are
+    sent to the same video.
+    """
     try:
         count = max(1, min(200, int(s.get("count", 10) or 10)))
         minutes = max(1.0, float(s.get("check_minutes", 10) or 10))
@@ -1979,6 +2004,8 @@ def build_assist(s: dict) -> tuple[str, list[str], Path]:
     genre = str(s.get("genre", "")).strip().lower()
     cmd = _py(SCRIPTS["assist"]) + ["--profile", profile, "--count", str(count),
                                     "--check-minutes", f"{minutes:g}"]
+    if slots > 1:
+        cmd += ["--slot", str(slot), "--slots", str(slots)]
     if genre in GENRES:
         cmd += ["--genre", genre]
     flags = {"emoji": "--emoji", "split": "--split", "in_sentence": "--in-sentence", "quote": "--quote"}
@@ -2037,6 +2064,11 @@ def preview(tool: str, s: dict) -> str:
             many = len(plan) > 1
             return "\n".join(
                 " ".join(build_search_for(sg, pl, ct, many)[1][1:]) for sg, pl, ct in plan
+            )
+        if tool == "assist":
+            names = assist_profiles(s)
+            return "\n".join(
+                " ".join(build_assist_for(s, n, i, len(names))[1][1:]) for i, n in enumerate(names)
             )
         _, cmd, _ = BUILDERS[tool](s)
         return " ".join(cmd[1:])  # the interpreter path is noise
@@ -2643,6 +2675,21 @@ class Handler(BaseHTTPRequestHandler):
                             args=(job, dict(sg), plat),
                             daemon=True,
                         ).start()
+                self._json({"ok": True, "job": started[0], "jobs": started})
+                return
+
+            if tool == "assist":
+                # ONE WINDOW PER ACCOUNT, all at once, each on its own share of
+                # the links (build_assist_for).
+                try:
+                    names = assist_profiles(s["assist"])
+                    built = [build_assist_for(s["assist"], n, i, len(names))
+                             for i, n in enumerate(names)]
+                except ValueError as e:
+                    self._json({"error": str(e)}, 400)
+                    return
+                commit()
+                started = [RUNNER.start(tool, t, c, d).id for t, c, d in built]
                 self._json({"ok": True, "job": started[0], "jobs": started})
                 return
             try:

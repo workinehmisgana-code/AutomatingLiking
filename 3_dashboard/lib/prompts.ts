@@ -41,6 +41,7 @@
 // snapshot again, and read the diff before deploying.
 
 import {
+  DEFAULT_COMMENT_STYLE,
   genreOfProduct,
   GENRE_LABELS,
   PROMO_EXTRA_TAG_MAX,
@@ -708,10 +709,7 @@ export function outputRules(
     // Diversity has to be in the SUBJECT, or every comment is one sentence with
     // a different adjective in it.
     `Vary the batch by changing what each one is ABOUT, not by using bigger words. ` +
-    (style.emoji
-      ? `End each with one upbeat emoji that fits, varied across the batch; emoji do not ` +
-        `count as words. `
-      : `No emoji. `) +
+    emojiSentence(style.emoji) +
     `Return strict JSON: {"comments": ["...", ...]}, one per input, same order.`
   )
 }
@@ -841,20 +839,32 @@ export function buildAudiencePrompt(
   product: Product,
   category: LinkCategory,
   band: PromptBand,
-  style: CommentStyle
+  style: CommentStyle,
+  /** The admin's own wording for the options (Comments page), where saved. */
+  options: OptionPrompts = {}
 ): string {
   const mention = productWords(product, style.splitBrand)
   const forms = productForms(product)
+  const own = (key: OptionPromptKey) => fillOptionPrompt(options[key], product, mention)
+  const inSentence = style.inSentence ? own('in_sentence') : null
+  const voiceKey = `voice_${style.voice}` as OptionPromptKey
+  const emojiKey: OptionPromptKey = style.emoji ? 'emoji_on' : 'emoji_off'
+  let rules = outputRules(band, style, mention, forms)
+  const emojiOwn = own(emojiKey)
+  if (emojiOwn !== null) {
+    const builtEmoji = emojiSentence(style.emoji)
+    rules = rules.includes(builtEmoji) ? rules.replace(builtEmoji, emojiOwn + ' ') : rules
+  }
   return (
     productBackground(product) +
     SEP +
     angleFor(product, category) +
     SEP +
     noteFor(product, mention) +
-    inSentenceRule(style, mention) +
+    (inSentence !== null ? (inSentence ? inSentence + SEP : '') : inSentenceRule(style, mention)) +
     naiveVoice(product) +
     SEP +
-    voiceShapeRule(style, mention, product) +
+    (own(voiceKey) !== null ? own(voiceKey) + ' ' : voiceShapeRule(style, mention, product)) +
     // The original is a STYLE reference only. An earlier version said "keep its
     // general intent", and the three audiences came back nearly identical —
     // "purifytext beats rivals" / "purifytext saved me" — because the base
@@ -863,8 +873,109 @@ export function buildAudiencePrompt(
     `MESSAGE from the audience above. Say something that only makes sense to that ` +
     `audience. ` +
     SEP +
-    outputRules(band, style, mention, forms)
+    rules
   )
+}
+
+// ── THE OPTIONS' OWN WORDING ────────────────────────────────────────────────
+//
+// Each switch on the Comments page that is an INSTRUCTION to the model has a
+// piece of the prompt, and the admin can rewrite that piece per product. Split
+// the brand, Quote the brand and the first-comment rule are not in the prompt
+// at all — they are applied to the text after it comes back — so they have no
+// wording to edit.
+
+export const OPTION_PROMPT_KEYS = [
+  'emoji_on',
+  'emoji_off',
+  'in_sentence',
+  'voice_recommendation',
+  'voice_question',
+  'voice_informational',
+  'voice_curious',
+] as const
+export type OptionPromptKey = (typeof OPTION_PROMPT_KEYS)[number]
+export type OptionPrompts = Partial<Record<OptionPromptKey, string>>
+
+export function isOptionPromptKey(v: unknown): v is OptionPromptKey {
+  return typeof v === 'string' && (OPTION_PROMPT_KEYS as readonly string[]).includes(v)
+}
+
+export const OPTION_PROMPT_LABELS: Record<OptionPromptKey, string> = {
+  emoji_on: 'Emoji — on',
+  emoji_off: 'Emoji — off',
+  in_sentence: 'Name inside the sentence — on',
+  voice_recommendation: 'Voice: recommendation',
+  voice_question: 'Voice: question',
+  voice_informational: 'Voice: informational',
+  voice_curious: 'Voice: curious',
+}
+
+/** The emoji sentence outputRules writes, on or off. */
+function emojiSentence(on: boolean): string {
+  return on
+    ? `End each with one upbeat emoji that fits, varied across the batch; emoji do not ` +
+        `count as words. `
+    : `No emoji. `
+}
+
+/**
+ * The built wording of one option, with {name} where the product's name goes —
+ * what the editor starts from.
+ */
+export function defaultOptionPrompt(key: OptionPromptKey, product: Product): string {
+  const name = '{name}'
+  if (key === 'emoji_on') return emojiSentence(true).trim()
+  if (key === 'emoji_off') return emojiSentence(false).trim()
+  if (key === 'in_sentence') {
+    return inSentenceRule({ ...DEFAULT_COMMENT_STYLE, inSentence: true }, name).trim()
+  }
+  const voice = key.slice('voice_'.length) as CommentStyle['voice']
+  return voiceShapeRule({ ...DEFAULT_COMMENT_STYLE, voice }, name, product).trim()
+}
+
+/**
+ * The admin's wording, filled in: {name} → the name as the switches write it,
+ * {product} → the joined name. null when nothing is saved (use the built
+ * wording); '' when the admin saved it empty on purpose (say nothing).
+ */
+export function fillOptionPrompt(
+  text: string | undefined,
+  product: Product,
+  mention: string
+): string | null {
+  if (text === undefined || text === null) return null
+  return String(text).split('{name}').join(mention).split('{product}').join(product).trim()
+}
+
+/** The line an edited prompt gets added when it no longer asks for the JSON the
+ *  generator parses — without it a whole batch would come back unreadable. */
+export const EDITED_PROMPT_JSON_LINE =
+  'Return strict JSON: {"comments": ["...", ...]}, one per input, same order.'
+
+/** What can be written in an edited prompt and is filled in when it is sent. */
+export const EDITED_PROMPT_PLACEHOLDERS = ['{product}', '{name}', '{min}', '{max}'] as const
+
+/**
+ * An admin's edited prompt, ready to send.
+ *
+ * {product} is the joined name (purifytext), {name} the name as the switches
+ * write it (purify text with Split on), {min} / {max} the word range. And the
+ * JSON instruction is added back if the edit removed it.
+ */
+export function fillEditedPrompt(
+  text: string,
+  product: Product,
+  band: PromptBand,
+  style: CommentStyle
+): string {
+  const filled = text
+    .split('{product}').join(product)
+    .split('{name}').join(productWords(product, style.splitBrand))
+    .split('{min}').join(String(band.min))
+    .split('{max}').join(String(band.max))
+    .trim()
+  return /"comments"/.test(filled) ? filled : filled + SEP + EDITED_PROMPT_JSON_LINE
 }
 
 /**

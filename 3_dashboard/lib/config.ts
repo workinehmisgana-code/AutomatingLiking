@@ -1681,3 +1681,11 @@ export const CLASSIFY_BATCH = 100
 // Rewrites must be this many words (inclusive) and mention the product name.
 export const COMMENT_WORD_MIN = 3
 export const COMMENT_WORD_MAX = 8
+
+/**
+ * How many automatic blocks a worker can have before the next one is permanent
+ * (lib/db blockUser). Here rather than in lib/db so the admin dashboard, a
+ * client component, shows the same number — it used to say "of 3" whatever
+ * this was set to.
+ */
+export const AUTO_BLOCKS_BEFORE_FOREVER = 10

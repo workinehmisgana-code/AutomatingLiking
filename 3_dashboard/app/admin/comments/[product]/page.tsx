@@ -7,6 +7,8 @@ import {
   getCategoryComments,
   getCommentSetSizes,
   getActiveCommentProducts,
+  getEditedPrompts,
+  getOptionPrompts,
 } from '@/lib/db'
 import {
   audiencesForProduct,
@@ -70,6 +72,11 @@ export default async function AdminProductCommentsPage({
   // for a humanizer, one for the others, because the classifier is not run on
   // them and every link in them is 'generic'. Each is read, never generated
   // here: generation only happens when the admin asks for it.
+  // The admin's own prompt wording, per audience, where one is saved.
+  const optionPrompts = await getOptionPrompts(product).catch(() => ({}) as Record<string, string>)
+  const edited = await getEditedPrompts(product).catch(
+    () => ({}) as Record<string, { prompt: string; updatedAt: string }>
+  )
   const perCategory = await Promise.all(
     audiencesForProduct(product).map(async (category) => {
       const row = await getCategoryComments(product, category).catch(() => null)
@@ -80,6 +87,8 @@ export default async function AdminProductCommentsPage({
         // The voices this set is rebuilt from. Empty means "the product's
         // current voice", which is what every set did before mixes were kept.
         voices: row?.voices ?? [],
+        editedPrompt: edited[category]?.prompt ?? null,
+        editedAt: edited[category]?.updatedAt ?? null,
       }
     })
   )
@@ -107,6 +116,7 @@ export default async function AdminProductCommentsPage({
       top={top}
       perCategory={perCategory}
       products={products}
+      optionPrompts={optionPrompts}
     />
   )
 }

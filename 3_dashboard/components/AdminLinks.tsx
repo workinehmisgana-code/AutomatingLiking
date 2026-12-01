@@ -1360,7 +1360,7 @@ export default function AdminLinks({
             : ''),
         extract: () => `read ${dt.read} link(s) · ${dt.progress} · ${dt.withOurs} carry ours`,
         categorise: () => `categorised ${dt.processed} · ${dt.remaining} left`,
-        recluster: () => `rescored ${dt.scored} of ${dt.total} link(s)`,
+        recluster: () => (dt.queued ? `rescore of ${dt.total} link(s) queued` : `rescored ${dt.scored} of ${dt.total} link(s)`),
       }
       const what = say[String(d.stage)]?.() ?? JSON.stringify(dt).slice(0, 120)
       setHarvestNote(
@@ -1949,9 +1949,12 @@ export default function AdminLinks({
       if (!res.ok) { alert(d?.error || 'Recluster failed.'); return }
       setReclusterOpen(false)
       alert(
-        `Reclustered ${Number(d.scored ?? 0).toLocaleString()} link(s)` +
-        (d.skippedBlocked ? `, left ${Number(d.skippedBlocked).toLocaleString()} blocked link(s) untouched` : '') +
-        '.'
+        d.queued
+          ? `Rescore queued for all ${Number(d.total ?? 0).toLocaleString()} link(s) with these weights — ` +
+            `the clusters update within a couple of minutes.`
+          : `Reclustered ${Number(d.scored ?? 0).toLocaleString()} link(s)` +
+            (d.skippedBlocked ? `, left ${Number(d.skippedBlocked).toLocaleString()} blocked link(s) untouched` : '') +
+            '.'
       )
       loadWindow(winStart)
     } finally {

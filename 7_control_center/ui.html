@@ -764,20 +764,26 @@
       <div class="head">
         <div>
           <h2>Comment by hand</h2>
-          <p>Opens one of your accounts on a genre's TikTok links, one at a time, with a comment
-             from the dashboard <b>already copied</b> — you paste it and post it yourself. After
-             each one, answer in the job's box: <b>Enter</b> = posted, <b>s</b> = skip, <b>q</b> = stop.
+          <p>Opens your accounts on a genre's TikTok links, one link at a time, with a comment
+             from the dashboard ready to paste — you paste it and post it yourself. A panel in the
+             bottom-left of each window shows the account, the comment and the buttons
+             <b>Copy</b> / <b>Posted ✓</b> / <b>Skip</b> / <b>Stop</b> (or type in the job's box:
+             <b>Enter</b> = posted, <b>s</b> = skip, <b>c</b> = copy, <b>q</b> = stop). With one account
+             the comment is copied for you; with several, press Copy in the window you are using,
+             because all the windows share one clipboard.
              Every comment you post is checked again later, and the job ends with a report of how
              many are still there.</p>
         </div>
       </div>
 
       <div class="card">
-        <h3>Account</h3>
+        <h3>Accounts</h3>
         <p class="sub">The account liker's saved TikTok logins (6_comment_liker), with the
-           TikTok username each one is signed in as.</p>
-        <label class="f"><span>Comment with</span>
-          <select id="a_profile"><option value="">— pick an account —</option></select></label>
+           TikTok username each one is signed in as. Tick several to work them side by side:
+           each opens in its own window (tiled on the screen, each with its own colour), and
+           they split the links so no two accounts get the same video.</p>
+        <div id="a_profile_pick" class="checks"></div>
+        <input type="hidden" id="a_profiles">
       </div>
 
       <div class="card">
@@ -811,7 +817,7 @@
            list could not be read fully, which is not the same as removed.</p>
         <div class="cmd" id="a_cmd"></div>
         <div class="row" style="margin-top:14px">
-          <button class="btn" onclick="start('assist')">Open the account</button>
+          <button class="btn" onclick="start('assist')">Open the accounts</button>
         </div>
       </div>
     </section>
@@ -861,7 +867,7 @@ const FIELDS = {
             upload_after:'s_upload_after', upload_each_keyword:'s_upload_each_keyword',
             upload_mode:'s_upload_mode',
             browser_profiles:'s_browser_profiles', use_liker_profiles:'s_use_liker_profiles' },
-  assist: { profile:'a_profile', genre:'a_genre', count:'a_count', check_minutes:'a_check_minutes',
+  assist: { profiles:'a_profiles', genre:'a_genre', count:'a_count', check_minutes:'a_check_minutes',
             emoji:'a_emoji', split:'a_split', in_sentence:'a_in_sentence', quote:'a_quote' },
   harvest:{ limit:'h_limit', accounts:'h_accounts', genre:'h_genre',
             dry_run:'h_dry_run', upload:'h_upload' },
@@ -1201,19 +1207,31 @@ async function loadLogins() {
     const r = await fetch('/api/logins');
     logins = (await r.json()).logins || [];
   } catch (e) { return; }
-  // Comment by hand: one account, shown with its TikTok username.
-  const ap = $('a_profile');
-  if (ap) {
-    const want = (STATE && STATE.settings && STATE.settings.assist && STATE.settings.assist.profile) || ap.value;
-    ap.innerHTML = '<option value="">— pick an account —</option>';
+  // Comment by hand: any number of accounts, each shown with its TikTok username.
+  const apBox = $('a_profile_pick'), apField = $('a_profiles');
+  if (apBox && apField) {
+    const saved = (STATE && STATE.settings && STATE.settings.assist) || {};
+    if (!apField.value) apField.value = saved.profiles || saved.profile || '';
+    const picked = () => new Set((apField.value || '').split(',').map(x => x.trim()).filter(Boolean));
+    apBox.innerHTML = logins.length ? '' : '<span class="sub">No saved logins yet — run login.py in 6_comment_liker first.</span>';
     const sorted = [...logins].sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }));
     for (const l of sorted) {
-      const o = document.createElement('option');
-      o.value = l.name;
-      o.textContent = `${l.name} — ${l.username ? '@' + l.username : 'username unknown'}` + (l.ready ? '' : ' (never signed in)');
-      ap.appendChild(o);
+      const lab = document.createElement('label');
+      lab.className = 'c';
+      lab.title = l.ready ? 'signed in' : 'never opened — login.py has not run for this one';
+      const cb = document.createElement('input');
+      cb.type = 'checkbox';
+      cb.checked = picked().has(l.name);
+      cb.addEventListener('change', () => {
+        const set = picked();
+        if (cb.checked) set.add(l.name); else set.delete(l.name);
+        apField.value = [...set].join(',');
+        apField.dispatchEvent(new Event('input', { bubbles: true }));
+      });
+      lab.appendChild(cb);
+      lab.appendChild(document.createTextNode(` ${l.name} — ${l.username ? '@' + l.username : 'username unknown'}` + (l.ready ? '' : ' · never signed in')));
+      apBox.appendChild(lab);
     }
-    ap.value = want || '';
   }
   if (!logins.length) {
     box.innerHTML = '<span class="sub">No saved logins yet \u2014 run login.py in 6_comment_liker first.</span>';

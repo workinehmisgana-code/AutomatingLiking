@@ -6,6 +6,7 @@ import { userIdFromApp } from '@/lib/appAuth'
 import {
   countRecentClicks,
   recordClick,
+  recordLinkPace,
   recordCleanSessionClick,
   getServeOnlyClean,
   getEffectivePlatformLimit,
@@ -106,6 +107,11 @@ export async function POST(req: NextRequest) {
       : await serveCommentReliably(url)
 
     await recordClick(userId, url, searchQuery, platform, served.product, served.comment)
+    // How long since this user's previous link (lib/db recordLinkPace). The
+    // phone's own tap-to-tap time when the app sends one (newer APKs), else the
+    // server's. Never allowed to fail the click.
+    const sentGap = Number(b?.gap_ms)
+    await recordLinkPace(userId, Number.isFinite(sentGap) && sentGap > 0 ? sentGap : null).catch(() => null)
     // While "only links with none of ours" is on the permanent record is
     // ignored when serving, so without this the same link comes back on every
     // fetch of the session. Recorded alongside, never instead: the permanent

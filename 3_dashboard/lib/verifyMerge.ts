@@ -5,8 +5,8 @@
 // copy of this would drift, and the thing it would drift on is what the pool
 // contains.
 
-import { list, put } from '@vercel/blob'
-import { invalidatePoolFile } from './videos'
+import { fetchPoolRows } from './videos'
+import { ensurePoolReady, getPoolRowsByKeys, markPoolChanged, poolCount, poolKey, upsertPoolRows } from './poolStore'
 import { DEFAULT_GENRE, platformFromUrl } from './config'
 import {
   getVerifyLinksByUrls,
@@ -27,22 +27,14 @@ export interface MergeResult {
   count: number
 }
 
-/** Dedup key: URL without query/trailing slash (TikTok links carry no ?v=). */
+/** Dedup key: the pool's own (lib/poolStore poolKey). */
 export function urlKey(v: Video): string {
-  const raw = String(v.url ?? '').trim()
-  return raw ? raw.split('?')[0].replace(/\/+$/, '') : ''
+  return poolKey(v)
 }
 
 export async function loadVideos(): Promise<Video[]> {
-  const { blobs } = await list({ prefix: 'videos.json' })
-  if (!blobs.length) return []
-  const res = await fetch(blobs[0].url, {
-    headers: { Authorization: `Bearer ${process.env.BLOB_READ_WRITE_TOKEN}` },
-    cache: 'no-store',
-  })
-  if (!res.ok) return []
-  const data = await res.json()
-  return Array.isArray(data) ? (data as Video[]) : []
+  // lib/videos fetchPoolRows: the lightest way to read the 140 MB pool.
+  return (await fetchPoolRows()) as Video[]
 }
 
 /** The pool row a staged link becomes when it is merged. */
@@ -130,12 +122,11 @@ export async function mergeVerifyLinks(opts: {
   // (clicks, title, search rank and the rest stay intact) and only has its
   // engagement refreshed — and only with a valid positive value, so a scrape
   // that returned 0 never wipes a real count.
-  const existing = await loadVideos()
-  const byUrl = new Map<string, Video>()
-  for (const v of existing) {
-    const k = urlKey(v)
-    if (k) byUrl.set(k, v)
-  }
+  // Only the stored rows these links name — the pool is in Postgres now
+  // (lib/poolStore), and reading all of it is what ran functions out of memory.
+  await ensurePoolReady()
+  const byUrl = (await getPoolRowsByKeys(incoming.map(urlKey))) as Map<string, Video>
+  const write = new Map<string, Video>()
   let added = 0
   let updated = 0
   for (const v of incoming) {
@@ -143,8 +134,9 @@ export async function mergeVerifyLinks(opts: {
     if (!k) continue
     const stored = byUrl.get(k)
     if (!stored) {
+      if (!write.has(k)) added++
       byUrl.set(k, v)
-      added++
+      write.set(k, v)
       continue
     }
     let changed = false
@@ -170,18 +162,15 @@ export async function mergeVerifyLinks(opts: {
       stored.posted_date = v.posted_date
       changed = true
     }
-    if (changed) updated++
+    if (changed) {
+      updated++
+      write.set(k, stored)
+    }
   }
 
-  const videos = Array.from(byUrl.values())
-  // The pool file is being replaced, so the cached copy of it is wrong from
-  // this moment; the next reader downloads the new one.
-  invalidatePoolFile()
-  await put('videos.json', JSON.stringify(videos), {
-    access: 'public',
-    addRandomSuffix: false,
-    contentType: 'application/json',
-  })
+  // New links go to the end of the pool; videos.json follows within a minute.
+  await upsertPoolRows(Array.from(write.values()))
+  if (write.size > 0) await markPoolChanged()
 
   // Cache their titles so the main list shows them, then drop from the verify list.
   const titles: Record<string, string> = {}
@@ -189,5 +178,5 @@ export async function mergeVerifyLinks(opts: {
   await saveLinkTitles(titles).catch(() => {})
   const removed = await deleteVerifyLinks(mergedUrls)
 
-  return { added, updated, removed, skippedBlocked, count: videos.length }
+  return { added, updated, removed, skippedBlocked, count: await poolCount().catch(() => 0) }
 }

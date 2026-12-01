@@ -2,10 +2,11 @@ import { NextResponse, type NextRequest } from 'next/server'
 import { activeProductsForPlatform, getLinkCategory, pickFairProductForUrl } from '@/lib/db'
 import { DEFAULT_GENRE, productsInGenre } from '@/lib/config'
 import { genreOfUrl } from '@/lib/videos'
-import { getFreshCategoryComments } from '@/lib/commentGen'
+import { getFreshCategoryComments, commentInStyle } from '@/lib/commentGen'
 import {
   isProduct,
   isLinkCategory,
+  fallbackCategory,
   FALLBACK_COMMENT_CATEGORY,
   platformFromUrl,
   type LinkCategory,
@@ -31,6 +32,8 @@ export const maxDuration = 60
 //
 //   GET /api/links/comment?token=…&url=…            fair pick, as the app gets
 //   GET /api/links/comment?token=…&url=…&product=purifytext   that product
+//   GET /api/links/comment?token=…&url=…&emoji=1&split=0&inSentence=1&quote=0
+//       a comment written in that style (the control center's Comment tab)
 
 export async function GET(req: NextRequest) {
   const token = process.env.LINKS_EXPORT_TOKEN
@@ -82,6 +85,30 @@ export async function GET(req: NextRequest) {
   // comment sections. A link with no category of its own gets
   // FALLBACK_COMMENT_CATEGORY.
   const stored = await getLinkCategory(url).catch(() => null)
+
+  // THE STYLE CHOSEN BY THE CALLER (the control center's Comment tab): any of
+  // emoji / split / inSentence / quote given as 0 or 1 asks for a comment
+  // WRITTEN in that style (lib/commentGen commentInStyle), whatever the product's
+  // own switches say. The audience fallback is the genre's, as the app's is.
+  const sp = req.nextUrl.searchParams
+  if (['emoji', 'split', 'inSentence', 'quote'].some((k) => sp.has(k))) {
+    const on = (k: string) => sp.get(k) === '1' || sp.get(k) === 'true'
+    const genre = await genreOfUrl(url).catch(() => DEFAULT_GENRE)
+    const cat: LinkCategory = isLinkCategory(stored) ? stored : fallbackCategory(genre)
+    const got = isProduct(product)
+      ? await commentInStyle(product, cat, {
+          emoji: on('emoji'),
+          splitBrand: on('split'),
+          quoteBrand: on('quote'),
+          inSentence: on('inSentence'),
+        }).catch(() => null)
+      : null
+    if (!got) {
+      return NextResponse.json({ error: `No ${cat} comments for ${product}` }, { status: 409 })
+    }
+    return NextResponse.json({ ok: true, url, product, category: cat, comment: got.comment, styled: got.styled })
+  }
+
   const category: LinkCategory = isLinkCategory(stored) ? stored : FALLBACK_COMMENT_CATEGORY
 
   const { comments } = await getFreshCategoryComments(product, category).catch(() => ({

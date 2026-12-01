@@ -1,5 +1,5 @@
-import { list } from '@vercel/blob'
 import { NextRequest, NextResponse } from 'next/server'
+import { fetchPoolRows } from '@/lib/videos'
 
 export const dynamic = 'force-dynamic'
 
@@ -18,15 +18,7 @@ export async function GET(req: NextRequest) {
   }
 
   try {
-    const { blobs } = await list({ prefix: 'videos.json' })
-    if (!blobs.length) {
-      return new NextResponse('', { headers: { 'Content-Type': 'text/plain; charset=utf-8' } })
-    }
-    const res = await fetch(blobs[0].url, {
-      headers: { Authorization: `Bearer ${process.env.BLOB_READ_WRITE_TOKEN}` },
-      cache: 'no-store',
-    })
-    const data = (await res.json()) as Array<{ url?: unknown; platform?: unknown }>
+    const data = (await fetchPoolRows()) as Array<{ url?: unknown; platform?: unknown }>
     const platform = req.nextUrl.searchParams.get('platform')
     const urls = (Array.isArray(data) ? data : [])
       .filter((v) => !platform || String(v.platform ?? '') === platform)

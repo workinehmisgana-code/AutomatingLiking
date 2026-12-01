@@ -446,7 +446,7 @@ class BubbleService : Service() {
             removalMode = false
             removals.clear()
             removalOpen = null
-            showCheckResult("✅ All your comments are removed — back to normal links")
+            showCheckResult("✅ All your comments are removed — back to normal links. 💰 Your payment is not reduced.")
             applyMode()
             refreshData()
             return
@@ -454,7 +454,7 @@ class BubbleService : Service() {
         if (removalIndex >= removals.size) removalIndex = 0
         applyMode() // back to "Open 🗑" for the next one
         urlView?.text = idleText()
-        showCheckResult("✅ Removed. ${removals.size} left — tap Open 🗑 for the next one")
+        showCheckResult("✅ Removed — your payment is not reduced. ${removals.size} left — tap Open 🗑 for the next one")
     }
 
     /**
@@ -525,9 +525,17 @@ class BubbleService : Service() {
         // comments are spread fairly across products.
         val fallback = CommentStore.pick(this)
 
+        // TIME SINCE THE LAST LINK THIS PHONE WAS SERVED, tap to tap. The
+        // dashboard keeps each worker's daily average of it (link_pace_daily);
+        // measured here so the network's delay is not part of it.
+        val tapAt = System.currentTimeMillis()
+        val lastServed = paceStore().getLong("last_served_at", 0L)
+        val gapMs = if (lastServed > 0L && tapAt > lastServed) tapAt - lastServed else null
+
         lock()
         thread {
-            val (code, respBody) = postClick(token, item)
+            val (code, respBody) = postClick(token, item, gapMs)
+            if (code in 200..299) paceStore().edit().putLong("last_served_at", tapAt).apply()
             val serverComment = try {
                 // isNull first: optString turns a JSON null into the text "null",
                 // which workers then pasted under videos.
@@ -1302,7 +1310,8 @@ class BubbleService : Service() {
                     urlView?.text = idleText()
                     if (removalOpen == null) {
                         showCheckResult("🧹 The admin asked you to delete your comment on ${removals.size} link(s). " +
-                            "Tap Open 🗑, delete it, then tap the green ✓ Removed button. Normal links come back when all are done.")
+                            "Tap Open 🗑, delete it, then tap the green ✓ Removed button. Normal links come back when all are done. " +
+                            "💰 Your payment will NOT be reduced for the comments you remove.")
                     }
                 } else {
                     urlView?.text = idleText()
@@ -1438,7 +1447,9 @@ class BubbleService : Service() {
      * longer send a product of our own. The cached pool is only a fallback for
      * when the response carries no comment (offline, older server).
      */
-    private fun postClick(token: String, item: LinkStore.Item): Pair<Int, String> {
+    private fun paceStore() = getSharedPreferences("link_pace", Context.MODE_PRIVATE)
+
+    private fun postClick(token: String, item: LinkStore.Item, gapMs: Long? = null): Pair<Int, String> {
         return try {
             val c = (URL(Config.CLICK_URL).openConnection() as HttpURLConnection).apply {
                 requestMethod = "POST"
@@ -1450,6 +1461,7 @@ class BubbleService : Service() {
             }
             val body = JSONObject().apply {
                 put("url", item.url); put("platform", item.platform); put("search_query", item.query)
+                if (gapMs != null) put("gap_ms", gapMs)
             }.toString()
             c.outputStream.use { it.write(body.toByteArray()) }
             val code = c.responseCode

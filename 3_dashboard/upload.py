@@ -316,7 +316,9 @@ def upload(videos: list[dict], mode: str = "replace", genre: str = DEFAULT_GENRE
                   f"updated {data.get('updated', '?')} existing link(s) (like count / search rank) "
                   f"(of {data.get('received', '?')} sent) → {data.get('count', '?')} videos stored in total.")
             print(f"    Titles cached: {data.get('titlesSaved', 0)}"
-                  f" · posted-date clusters re-scored: {data.get('scored', 0)} link(s)")
+                  + (" · posted-date clusters: rescore queued (within a couple of minutes)"
+                     if data.get('rescoreQueued')
+                     else f" · posted-date clusters re-scored: {data.get('scored', 0)} link(s)"))
             _report_protected(data)
         else:
             replaced = data.get("replacedPlatforms") or []
@@ -327,7 +329,9 @@ def upload(videos: list[dict], mode: str = "replace", genre: str = DEFAULT_GENRE
                   f"dropped {data.get('removed', '?')} link(s) no longer in the batch "
                   f"→ {data.get('count', '?')} videos stored in total.")
             print(f"    Titles cached: {data.get('titlesSaved', 0)}"
-                  f" · posted-date clusters re-scored: {data.get('scored', 0)} link(s)")
+                  + (" · posted-date clusters: rescore queued (within a couple of minutes)"
+                     if data.get('rescoreQueued')
+                     else f" · posted-date clusters re-scored: {data.get('scored', 0)} link(s)"))
             _report_protected(data)
     else:
         print(f"[!] Upload failed: {_explain_failure(r)}")

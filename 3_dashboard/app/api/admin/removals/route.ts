@@ -7,9 +7,11 @@ import {
   deleteRemovals,
   listRemovals,
   markRemovalsDone,
+  sweepRemovals,
 } from '@/lib/commentRemoval'
 
 export const dynamic = 'force-dynamic'
+export const maxDuration = 60
 
 // Admin → Comment removal: which workers must delete their comment on which links.
 async function admin(): Promise<boolean> {
@@ -42,6 +44,20 @@ export async function PATCH(req: NextRequest) {
   const b = (await req.json().catch(() => ({}))) as { ids?: unknown }
   await markRemovalsDone(ids(b.ids), 'admin')
   return NextResponse.json({ rows: await listRemovals() })
+}
+
+/**
+ * { ids } — CHECK NOW: read each video by the worker's TikTok username. Gone →
+ * crossed off; still there → stays (or goes back) on their list. The page sends
+ * a few at a time, so each call stays well inside the time limit.
+ */
+export async function PUT(req: NextRequest) {
+  if (!(await admin())) return NextResponse.json({ error: 'Forbidden' }, { status: 403 })
+  const b = (await req.json().catch(() => ({}))) as { ids?: unknown }
+  const list = ids(b.ids).slice(0, 30)
+  if (list.length === 0) return NextResponse.json({ error: 'Nothing to check' }, { status: 400 })
+  const result = await sweepRemovals({ ids: list, concurrency: 6 })
+  return NextResponse.json({ result, rows: await listRemovals() })
 }
 
 /** { ids } — take them off the list (the worker leaves removal mode if none are left). */

@@ -1,4 +1,3 @@
-import { list } from '@vercel/blob'
 import { headers } from 'next/headers'
 import { redirect } from 'next/navigation'
 import Dashboard from '@/components/Dashboard'
@@ -53,7 +52,7 @@ import {
   getUserPausedGenres,
   getServingGenreWeights,
 } from '@/lib/db'
-import { retiredUrlSet } from '@/lib/videos'
+import { fetchPoolRows, retiredUrlSet } from '@/lib/videos'
 import { buildUserFeed, FEED_PER_PLATFORM } from '@/lib/userFeed'
 import { commentCoverage } from '@/lib/serveComment'
 import { pendingRemovals } from '@/lib/commentRemoval'
@@ -68,22 +67,13 @@ import {
   SHOW_OTHER_TASKS,
   VERIFY_VIDEO_URL,
   VERIFY_GATE_ENABLED,
-  repairRowPlatform,
 } from '@/lib/config'
 
 export const dynamic = 'force-dynamic'
 
 async function getVideos(): Promise<Video[]> {
   try {
-    const { blobs } = await list({ prefix: 'videos.json' })
-    if (!blobs.length) return []
-    const res = await fetch(blobs[0].url, {
-      headers: { Authorization: `Bearer ${process.env.BLOB_READ_WRITE_TOKEN}` },
-      cache: 'no-store',
-    })
-    if (!res.ok) return []
-    const data = await res.json()
-    return Array.isArray(data) ? (data as Video[]).map(repairRowPlatform) : []
+    return (await fetchPoolRows()) as Video[]
   } catch {
     return []
   }
@@ -349,6 +339,9 @@ export default async function Home() {
           The admin asked you to delete your comment on {toRemove} link{toRemove === 1 ? '' : 's'}. Open the
           app — it shows each link and checks that your comment is gone. Links to work on come back here and
           in the app once all of them are removed.
+        </p>
+        <p className="mt-2 font-medium text-emerald-300">
+          💰 Your payment will not be reduced for the comments you remove.
         </p>
       </div>
     )}

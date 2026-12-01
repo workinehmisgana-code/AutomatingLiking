@@ -1,6 +1,6 @@
 'use client'
 
-import { useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import type { RemovalRow } from '@/lib/commentRemoval'
 
 // Admin → Comment removal. Lines of "worker + link" put those workers into
@@ -34,6 +34,63 @@ export default function RemovalsAdmin({ initial }: { initial: RemovalRow[] }) {
     } finally {
       setBusy(false)
     }
+  }
+
+  // CHECK NOW: read the videos by each worker's TikTok username, a few per
+  // request so no call runs into the time limit, with progress on screen.
+  const [checking, setChecking] = useState<{ done: number; total: number } | null>(null)
+  async function checkIds(list: number[]) {
+    if (list.length === 0 || checking) return
+    const CHUNK = 8
+    const tally = { checked: 0, stillThere: 0, gone: 0, unknown: 0 }
+    setNote(null)
+    setChecking({ done: 0, total: list.length })
+    try {
+      for (let i = 0; i < list.length; i += CHUNK) {
+        const res = await fetch('/api/admin/removals', {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ ids: list.slice(i, i + CHUNK) }),
+        }).catch(() => null)
+        const d = res ? await res.json().catch(() => ({})) : {}
+        if (!res || !res.ok) {
+          setNote(`Check stopped at ${i} of ${list.length}: ${d.error || (res ? `HTTP ${res.status}` : 'no connection')}`)
+          return
+        }
+        if (Array.isArray(d.rows)) setRows(d.rows)
+        for (const k of Object.keys(tally) as (keyof typeof tally)[]) tally[k] += Number(d.result?.[k] ?? 0)
+        setChecking({ done: Math.min(i + CHUNK, list.length), total: list.length })
+      }
+      setNote(
+        `Checked ${tally.checked}: ${tally.stillThere} still there, ${tally.gone} removed (crossed off)` +
+          (tally.unknown ? `, ${tally.unknown} could not be read fully — try those again` : '')
+      )
+    } finally {
+      setChecking(null)
+    }
+  }
+
+  // Live: a worker's "Removed" tap is checked right then on the server, and
+  // shows up here on the next refresh without reloading the page.
+  const idle = useRef(true)
+  idle.current = !busy && !checking
+  useEffect(() => {
+    const t = setInterval(async () => {
+      if (!idle.current || document.hidden) return
+      const res = await fetch('/api/admin/removals').catch(() => null)
+      const d = res && res.ok ? await res.json().catch(() => null) : null
+      if (idle.current && Array.isArray(d?.rows)) setRows(d.rows)
+    }, 15000)
+    return () => clearInterval(t)
+  }, [])
+
+  const stamp = (iso: string | null) => (iso ? new Date(iso).toLocaleString([], { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' }) : '')
+  const statusOf = (r: RemovalRow): { text: string; cls: string } => {
+    if (r.doneAt) return { text: doneHow(r), cls: 'text-emerald-400' }
+    const who = r.checkedBy === 'worker' ? 'they tapped Removed' : 'checked'
+    if (r.stillText) return { text: `still there (${who} ${stamp(r.checkedAt)})`, cls: 'text-amber-300' }
+    if (r.checkNote) return { text: `couldn't confirm (${who} ${stamp(r.checkedAt)}): ${r.checkNote}`, cls: 'text-sky-300' }
+    return { text: 'waiting — they have not tapped Removed yet', cls: 'text-zinc-500' }
   }
 
   async function add() {
@@ -122,6 +179,16 @@ export default function RemovalsAdmin({ initial }: { initial: RemovalRow[] }) {
           <input type="checkbox" checked={showDone} onChange={(e) => setShowDone(e.target.checked)} />
           show finished
         </label>
+        <button
+          disabled={busy || !!checking}
+          onClick={() =>
+            checkIds(rows.filter((r) => !r.doneAt || r.doneHow === 'worker').map((r) => r.id))
+          }
+          className="ml-auto text-sm rounded-lg px-3 py-1.5 border border-sky-500/50 text-sky-300 hover:bg-sky-600/10 disabled:opacity-40"
+          title="Read every listed video and look for the worker's comment by their TikTok username. Gone → crossed off; still there → stays."
+        >
+          {checking ? `🔍 Checking ${checking.done}/${checking.total}…` : '🔍 Check all now'}
+        </button>
       </div>
 
       <div className="mt-3 space-y-3">
@@ -136,6 +203,14 @@ export default function RemovalsAdmin({ initial }: { initial: RemovalRow[] }) {
               </span>
               {g.pending.length > 0 && (
                 <span className="ml-auto flex gap-2">
+                  <button
+                    disabled={busy || !!checking}
+                    onClick={() => checkIds(g.pending.map((r) => r.id))}
+                    className="text-xs rounded px-2 py-1 border border-sky-500/50 text-sky-300 hover:bg-sky-600/10 disabled:opacity-40"
+                    title="Read each of their listed videos now"
+                  >
+                    🔍 Check
+                  </button>
                   <button
                     disabled={busy}
                     onClick={() => confirm(`Mark all ${g.pending.length} of ${g.name}'s links done?`) &&
@@ -161,9 +236,15 @@ export default function RemovalsAdmin({ initial }: { initial: RemovalRow[] }) {
                   {r.url}
                 </a>
                 {r.matchText && <span className="text-[11px] text-zinc-500">says &quot;{r.matchText}&quot;</span>}
-                <span className={`text-[11px] ${r.doneAt ? 'text-emerald-400' : r.stillText ? 'text-amber-300' : 'text-zinc-500'}`}>
-                  {r.doneAt ? doneHow(r) : r.stillText ? `still there (checked ${r.checkedAt?.slice(5, 16).replace('T', ' ')})` : 'waiting'}
-                </span>
+                <span className={`text-[11px] ${statusOf(r).cls}`}>{statusOf(r).text}</span>
+                <button
+                  disabled={busy || !!checking}
+                  onClick={() => checkIds([r.id])}
+                  className="text-[11px] rounded px-1.5 py-0.5 border border-sky-500/50 text-sky-300 hover:bg-sky-600/10 disabled:opacity-40"
+                  title="Read this video now"
+                >
+                  check
+                </button>
                 {!r.doneAt && (
                   <button
                     disabled={busy}

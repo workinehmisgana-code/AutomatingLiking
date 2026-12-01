@@ -11,8 +11,8 @@ android {
         applicationId = "com.repostearn.bubble"
         minSdk = 26
         targetSdk = 33
-        versionCode = 16
-        versionName = "4.5"
+        versionCode = 17
+        versionName = "4.6"
     }
 
     buildFeatures {

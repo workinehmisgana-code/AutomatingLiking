@@ -10,63 +10,35 @@
 // them in would let links nobody can ever be served distort the percentiles for
 // the links that are.
 
-import { list, put } from '@vercel/blob'
-import { type DateWeights, repairRowPlatform } from './config'
-import {
-  getAppState,
-  getBlockedPoolUrls,
-  getDateWeights,
-  getLinkStats,
-  setAppState,
-  type LinkStat,
-} from './db'
-import { overlayStats } from './linkStats'
-import { computeDateScores, type Scorable } from './dateScore'
+import { type DateWeights } from './config'
+import { getAppState, getDateWeights, setAppState } from './db'
+import { ensurePoolReady, markPoolChanged, poolCount } from './poolStore'
 import { releaseLock, takeLock } from './poolLock'
-
-type Video = Record<string, unknown> & { url?: unknown }
 
 export interface ReclusterResult {
   weights: DateWeights
   scored: number
   skippedBlocked: number
   total: number
+  /** The rescore was handed to /api/cron/pool, which runs it within a minute or two. */
+  queued?: boolean
 }
 
+/**
+ * Ask for the whole pool to be rescored.
+ *
+ * The pool is in Postgres now (lib/poolStore), and the rescore itself —
+ * rescorePool, by exactly the rules this function used to apply — runs in the
+ * every-minute /api/cron/pool, which has the time and memory for all 400k
+ * links. Callers here (the button, the hourly cron, the pipeline's last stage)
+ * only queue it. Weights passed in must already be saved (setDateWeights): the
+ * rescore reads the saved ones.
+ */
 export async function reclusterPool(explicit?: DateWeights): Promise<ReclusterResult> {
   const weights = explicit ?? (await getDateWeights())
-  if (!process.env.BLOB_READ_WRITE_TOKEN) {
-    throw new Error('Blob storage is not configured.')
-  }
-  const { blobs } = await list({ prefix: 'videos.json' })
-  if (!blobs.length) return { weights, scored: 0, skippedBlocked: 0, total: 0 }
-
-  const res = await fetch(blobs[0].url, {
-    headers: { Authorization: `Bearer ${process.env.BLOB_READ_WRITE_TOKEN}` },
-    cache: 'no-store',
-  })
-  const data = await res.json()
-  const videos: Video[] = Array.isArray(data) ? (data as Video[]).map(repairRowPlatform) : []
-  if (videos.length === 0) return { weights, scored: 0, skippedBlocked: 0, total: 0 }
-
-  // Refreshed counts first — otherwise a recluster scores the stale numbers
-  // straight back over the fresh ones. The same rows carry is_photo, which
-  // decides the video component far more accurately than the URL can.
-  const stats = await getLinkStats().catch(() => ({}) as Record<string, LinkStat>)
-  overlayStats(videos, stats)
-  const blocked = new Set(await getBlockedPoolUrls().catch(() => [] as string[]))
-  const active = videos.filter((v) => !blocked.has(String(v.url ?? '')))
-
-  // Mutates the rows in place, so untouched blocked entries stay exactly as they
-  // were and keep their position in the file.
-  const scored = computeDateScores(active as Scorable[], weights, (url) => stats[url]?.isPhoto)
-
-  await put('videos.json', JSON.stringify(videos), {
-    access: 'public',
-    addRandomSuffix: false,
-    contentType: 'application/json',
-  })
-  return { weights, scored, skippedBlocked: videos.length - active.length, total: videos.length }
+  await ensurePoolReady()
+  await markPoolChanged({ rescore: true })
+  return { weights, scored: 0, skippedBlocked: 0, total: await poolCount().catch(() => 0), queued: true }
 }
 
 

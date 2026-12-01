@@ -1,10 +1,10 @@
 import { NextResponse, type NextRequest } from 'next/server'
-import { put } from '@vercel/blob'
 import { headers } from 'next/headers'
 import { auth } from '@/lib/auth'
 import { isAdminEmail } from '@/lib/config'
 import { ALL_GENRES, DEFAULT_GENRE, isGenre } from '@/lib/config'
 import { loadVideosJson } from '@/lib/videos'
+import { ensurePoolReady, markPoolChanged, poolTiktokIdsPresent, upsertPoolRows } from '@/lib/poolStore'
 import {
   getBlockedLinksPage,
   getBlockedLinkUrls,
@@ -64,20 +64,18 @@ async function restoreToPool(
 ): Promise<number> {
   const tiktok = urls.filter((u) => videoId(u))
   if (tiktok.length === 0) return 0
-  if (!process.env.BLOB_READ_WRITE_TOKEN) return 0
 
-  const videos = (await loadVideosJson().catch(() => [])) as Record<string, unknown>[]
-  const present = new Set(
-    videos.map((v) => videoId(String(v.url ?? ''))).filter((x): x is string => !!x)
-  )
+  await ensurePoolReady()
+  const present = await poolTiktokIdsPresent(tiktok.map((u) => videoId(u) as string))
   const missing = tiktok.filter((u) => !present.has(videoId(u) as string))
   if (missing.length === 0) return 0
 
   const stats = await getLinkStats().catch(() => ({}) as Record<string, LinkStat>)
   const now = new Date().toISOString()
+  const restored: Record<string, unknown>[] = []
   for (const url of missing) {
     const hearts = stats[url]?.hearts ?? null
-    videos.push({
+    restored.push({
       url,
       platform: 'tiktok',
       search_query: '',
@@ -98,11 +96,9 @@ async function restoreToPool(
       genre: typeof genre === 'function' ? genre(url) : genre,
     })
   }
-  await put('videos.json', JSON.stringify(videos), {
-    access: 'public',
-    addRandomSuffix: false,
-    contentType: 'application/json',
-  })
+  // Into the pool table; videos.json follows within a minute (lib/poolStore).
+  await upsertPoolRows(restored)
+  await markPoolChanged()
   return missing.length
 }
 

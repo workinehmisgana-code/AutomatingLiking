@@ -22,6 +22,7 @@ import {
   productsInGenre,
   productsInScope,
   genreLabel,
+  AUTO_BLOCKS_BEFORE_FOREVER,
 } from '@/lib/config'
 import type {
   AdminData,
@@ -33,6 +34,7 @@ import type {
   ReferralEarnings,
   PayAdjustment,
   PayDay,
+  SignupDay,
 } from '@/lib/db'
 import ApkAdmin from '@/components/ApkAdmin'
 import GuideVideosAdmin from '@/components/GuideVideosAdmin'
@@ -680,7 +682,9 @@ export default function AdminDashboard({
     }
   }
 
-  async function markPaidPay(userId: string) {
+  // "Mark paid" alone, or "Mark paid and reset this user" (reset = the same as
+  // the "Reset this user" button, done right after the payout is recorded).
+  async function markPaidPay(userId: string, alsoReset = false) {
     setPayingUser(userId)
     try {
       // Snapshot the user's current state (kept by day) before the payment reset.
@@ -695,17 +699,38 @@ export default function AdminDashboard({
         return
       }
       const d = await res.json().catch(() => ({}))
-      setPayNote({ userId, ok: true, text: `✓ Paid${d.amount != null ? ` ${fmtBirr(Number(d.amount))} birr` : ''} — the user has been told` })
+      const paidText = `✓ Paid${d.amount != null ? ` ${fmtBirr(Number(d.amount))} birr` : ''} — the user has been told`
+      // Descriptors are refreshed on redo so a later undo reverses the new ones.
+      const holder: { undo: unknown; resetUndo: Record<string, unknown> | null } = { undo: d.undo, resetUndo: null }
+      if (alsoReset) {
+        const rr = await post('/api/admin/reset', { userId }).catch(() => null)
+        if (!rr || !rr.ok) {
+          const why = rr ? await failText(rr) : 'no connection'
+          setPayNote({ userId, ok: false, text: `${paidText}, but the reset failed: ${why}` })
+        } else {
+          const rd = await rr.json().catch(() => ({}))
+          holder.resetUndo = rd?.undo ?? null
+          setPayNote({ userId, ok: true, text: `${paidText} · reset — counters back to 0` })
+        }
+      } else {
+        setPayNote({ userId, ok: true, text: paidText })
+      }
       router.refresh()
-      // Descriptor is refreshed on redo so a later undo reverses the new payout.
-      const holder = { undo: d.undo }
       pushCmd({
-        label: `mark paid ${d.amount ?? ''}`,
-        undo: () => post('/api/admin/pay', { userId, action: 'undo-paid', undo: holder.undo }).then(() => {}),
+        label: `mark paid ${d.amount ?? ''}${alsoReset ? ' + reset' : ''}`,
+        undo: async () => {
+          if (holder.resetUndo) await post('/api/admin/reset', { action: 'restore', ...holder.resetUndo })
+          await post('/api/admin/pay', { userId, action: 'undo-paid', undo: holder.undo })
+        },
         redo: async () => {
           const r = await post('/api/admin/pay', { userId, action: 'paid' })
           const dd = await r.json().catch(() => ({}))
           holder.undo = dd.undo
+          if (alsoReset) {
+            const rr = await post('/api/admin/reset', { userId })
+            const rd = await rr.json().catch(() => ({}))
+            holder.resetUndo = rd?.undo ?? null
+          }
         },
       })
     } finally {
@@ -723,14 +748,22 @@ export default function AdminDashboard({
   // The user whose clicked links are shown (null = closed), plus the fetched list.
   const [clicksUser, setClicksUser] = useState<AdminUserRow | null>(null)
   const [clicksList, setClicksList] = useState<UserClick[] | null>(null)
+  // Daily average time between consecutive links served to that user.
+  const [clicksPace, setClicksPace] = useState<
+    { day: string; avgSec: number | null; gaps: number; minSec: number | null; maxSec: number | null; breaks: number }[]
+  >([])
+  const [paceBreakMin, setPaceBreakMin] = useState(20)
 
   async function openClicks(u: AdminUserRow) {
     setClicksUser(u)
     setClicksList(null) // show loading state
+    setClicksPace([])
     try {
       const res = await fetch(`/api/admin/user-clicks?userId=${encodeURIComponent(u.id)}`)
       const d = await res.json().catch(() => ({}))
       setClicksList(res.ok && Array.isArray(d.clicks) ? d.clicks : [])
+      setClicksPace(res.ok && Array.isArray(d.pace) ? d.pace : [])
+      if (Number(d.paceBreakMin) > 0) setPaceBreakMin(Number(d.paceBreakMin))
     } catch {
       setClicksList([])
     }
@@ -2177,6 +2210,9 @@ export default function AdminDashboard({
       {/* What was paid out, on each of the last 10 days a payment was made. */}
       <PayDaysTable days={data.payDays ?? []} />
 
+      {/* New accounts per day, last 7 days. */}
+      <SignupsTable days={data.dailySignups ?? []} />
+
       {/* Clicks per day, last 7 days (rolling — NOT scoped to the reset) */}
       <DailyClicksTable
         days={data.dailyClicks}
@@ -2359,6 +2395,12 @@ export default function AdminDashboard({
               onReviewVideo={reviewVideo}
               onApprove={() => approvePay(u.id)}
               onMarkPaid={() => markPaidPay(u.id)}
+              onMarkPaidReset={() => {
+                const name = u.profile?.name || u.name || u.email
+                if (confirm(`Mark ${name} paid AND reset this user? The reset is the same as "Reset this user".`)) {
+                  void markPaidPay(u.id, true)
+                }
+              }}
               payNote={payNote?.userId === u.id ? payNote : null}
               onMessage={() => {
                 setMsgBody('')
@@ -2575,6 +2617,46 @@ export default function AdminDashboard({
                 ✕
               </button>
             </div>
+
+            {clicksPace.length > 0 && (
+              <div className="mb-4 rounded-lg border border-zinc-800 bg-zinc-950/60 p-3">
+                <p className="text-xs text-zinc-300 font-medium">Time between links (daily average)</p>
+                <p className="text-[11px] text-zinc-500 mb-2">
+                  How long they stay on a link before the next one is served. Gaps over {paceBreakMin} min
+                  count as breaks and are left out. Days in Addis Ababa time.
+                </p>
+                <div className="max-h-48 overflow-y-auto">
+                  <table className="w-full text-xs tabular-nums">
+                    <thead>
+                      <tr className="text-zinc-500 text-left">
+                        <th className="font-normal py-1">Day</th>
+                        <th className="font-normal py-1">Average</th>
+                        <th className="font-normal py-1">Fastest</th>
+                        <th className="font-normal py-1">Slowest</th>
+                        <th className="font-normal py-1">Links timed</th>
+                        <th className="font-normal py-1">Breaks</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {clicksPace.map((p) => {
+                        const fmt = (s: number | null) =>
+                          s == null ? '—' : s >= 60 ? `${Math.floor(s / 60)}m ${Math.round(s % 60)}s` : `${s}s`
+                        return (
+                          <tr key={p.day} className="border-t border-zinc-800 text-zinc-300">
+                            <td className="py-1">{p.day}</td>
+                            <td className="py-1 text-emerald-300">{fmt(p.avgSec)}</td>
+                            <td className="py-1">{fmt(p.minSec)}</td>
+                            <td className="py-1">{fmt(p.maxSec)}</td>
+                            <td className="py-1">{p.gaps}</td>
+                            <td className="py-1">{p.breaks}</td>
+                          </tr>
+                        )
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            )}
 
             {clicksList === null ? (
               <p className="text-sm text-zinc-500 py-8 text-center">Loading…</p>
@@ -3501,6 +3583,7 @@ function UserCard({
   onReviewVideo,
   onApprove,
   onMarkPaid,
+  onMarkPaidReset,
   payNote,
   onMessage,
   onDeleteReply,
@@ -3564,6 +3647,8 @@ function UserCard({
   onReviewVideo: (id: number, status: 'approved' | 'rejected') => void
   onApprove: () => void
   onMarkPaid: () => void
+  /** Mark paid, then the same reset as "Reset this user". */
+  onMarkPaidReset: () => void
   /** What the last Approve / Mark paid / Reset on this user did. */
   payNote: { ok: boolean; text: string } | null
   onMessage: () => void
@@ -3829,7 +3914,7 @@ function UserCard({
                     ? 'Hard block — no sign-in.'
                     : 'They can self-unblock by entering a new value on sign-in.') +
                   (u.blockAuto
-                    ? ` Automatic blocks so far: ${autoBlocks}. After 3, the next one is permanent.`
+                    ? ` Automatic blocks so far: ${autoBlocks}. After ${AUTO_BLOCKS_BEFORE_FOREVER}, the next one is permanent.`
                     : '')
                 }
                 className={`text-[11px] font-semibold rounded px-1.5 py-0.5 border ${
@@ -3843,7 +3928,7 @@ function UserCard({
                 {u.blockAuto
                   ? u.blockReason === 'forever'
                     ? '🤖 auto-blocked for good'
-                    : `🤖 auto-blocked · ${autoBlocks} of 3`
+                    : `🤖 auto-blocked · ${autoBlocks} of ${AUTO_BLOCKS_BEFORE_FOREVER}`
                   : <>🚫 blocked · {rLabel}</>}
               </span>
             )
@@ -4915,6 +5000,14 @@ function UserCard({
               >
                 {paying ? 'Saving…' : 'Mark paid'}
               </button>
+              <button
+                onClick={onMarkPaidReset}
+                disabled={paying || pendingTotal <= 0}
+                className="text-sm text-white bg-amber-600 hover:bg-amber-500 rounded-lg px-4 py-2 min-h-[40px] disabled:opacity-50 transition-colors"
+                title="Mark paid, then reset this user — the same as the “Reset this user” button."
+              >
+                {paying ? 'Saving…' : 'Mark paid and Reset This User'}
+              </button>
             </div>
             {payNote && (
               <div
@@ -5158,6 +5251,57 @@ function TiktokAgeReport({
  * 💸 The last 10 payment days: what "Mark paid" sent out on each, newest first.
  * Click a day for who was paid and how much. Days are Addis Ababa time.
  */
+/**
+ * 🆕 Who joined: new accounts per day over the last week, newest first, with a
+ * bar for scale. A day opens to the names of the people who joined on it.
+ */
+function SignupsTable({ days }: { days: SignupDay[] }) {
+  const [openDay, setOpenDay] = useState<string | null>(null)
+  if (days.length === 0) return null
+  const total = days.reduce((n, d) => n + d.count, 0)
+  const top = Math.max(...days.map((d) => d.count), 1)
+  const newest = [...days].reverse()
+  const weekday = (day: string) =>
+    new Date(day + 'T12:00:00Z').toLocaleDateString('en-US', { weekday: 'short', timeZone: 'UTC' })
+  return (
+    <div className="rounded-xl border border-zinc-800 bg-zinc-900/40 p-3 mb-4">
+      <div className="flex flex-wrap items-baseline justify-between gap-2 mb-2">
+        <div className="text-sm font-semibold text-white">🆕 Joined — last {days.length} days</div>
+        <div className="text-[11px] text-zinc-500">
+          <span className="text-zinc-200 font-semibold tabular-nums">{total}</span> new account{total === 1 ? '' : 's'}
+          {' · '}{(total / days.length).toFixed(1)} a day on average
+        </div>
+      </div>
+      <div className="space-y-1">
+        {newest.map((d, i) => (
+          <div key={d.day}>
+            <button
+              type="button"
+              disabled={d.count === 0}
+              onClick={() => setOpenDay(openDay === d.day ? null : d.day)}
+              className="w-full flex items-center gap-3 text-xs text-left hover:bg-zinc-800/40 rounded px-1 py-0.5 disabled:hover:bg-transparent"
+              title={d.count ? 'Show who joined that day' : undefined}
+            >
+              <span className={`w-28 shrink-0 tabular-nums ${i === 0 ? 'text-emerald-300 font-semibold' : 'text-zinc-400'}`}>
+                {d.day} <span className="text-[10px] text-zinc-600">{i === 0 ? 'today' : weekday(d.day)}</span>
+              </span>
+              <span className="flex-1 h-2 rounded bg-zinc-800 overflow-hidden">
+                <span className="block h-full rounded bg-sky-500/70" style={{ width: `${(d.count / top) * 100}%` }} />
+              </span>
+              <span className="w-10 text-right tabular-nums text-zinc-200">{d.count}</span>
+            </button>
+            {openDay === d.day && d.names.length > 0 && (
+              <div className="ml-[7.5rem] mt-0.5 mb-1 text-[11px] text-zinc-400 flex flex-wrap gap-x-3 gap-y-0.5">
+                {d.names.map((n, k) => <span key={k}>{n}</span>)}
+              </div>
+            )}
+          </div>
+        ))}
+      </div>
+    </div>
+  )
+}
+
 function PayDaysTable({ days }: { days: PayDay[] }) {
   const [openDay, setOpenDay] = useState<string | null>(null)
   if (days.length === 0) return null

@@ -1,3 +1,10 @@
+// RETIRED 2026-12-01: this wrote videos.json directly. The pool lives in Postgres
+// now (lib/poolStore) and videos.json is rewritten from it every minute, so a
+// direct write is silently lost. Change pool_link instead.
+if (process.env.ALLOW_DIRECT_POOL_WRITE !== '1') {
+  console.error('[!] Retired: the link pool is in Postgres now (lib/poolStore); this script would write videos.json directly and be overwritten within a minute.')
+  process.exit(1)
+}
 // ONE-TIME SWEEP: every search-extracted link in the pool is title-checked
 // against its genre, the way an upload checks new links. Unrelated ones are
 // moved to Links to verify (keeping their keyword and rank, so verifying one

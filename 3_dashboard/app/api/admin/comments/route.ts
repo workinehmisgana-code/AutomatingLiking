@@ -14,7 +14,8 @@ import {
   regenerateCategory,
   appendToCategory,
 } from '@/lib/commentGen'
-import { deleteCategoryComment, setCategoryVoices } from '@/lib/db'
+import { deleteCategoryComment, setCategoryVoices, setEditedPrompt, setOptionPrompt } from '@/lib/db'
+import { isOptionPromptKey } from '@/lib/prompts'
 
 export const dynamic = 'force-dynamic'
 // Allow up to ~60s: rewriting several products calls the LLM sequentially.
@@ -179,6 +180,50 @@ export async function DELETE(req: NextRequest) {
   try {
     const removed = await deleteCategoryComment(product, category, text)
     return NextResponse.json({ ok: true, removed, category })
+  } catch (e) {
+    return NextResponse.json({ error: String(e) }, { status: 500 })
+  }
+}
+
+// PATCH { product, category, prompt } → save the admin's own wording for that
+// audience's prompt; regenerating then sends it instead of the built one.
+// PATCH { product, category, prompt: null } (or blank) → back to the built one.
+const PROMPT_MAX = 20_000
+export async function PATCH(req: NextRequest) {
+  const session = await auth.api.getSession({ headers: await headers() })
+  if (!isAdminEmail(session?.user?.email)) {
+    return NextResponse.json({ error: 'Forbidden' }, { status: 403 })
+  }
+  const body = await req.json().catch(() => ({}))
+  const product = String(body?.product ?? '')
+  // PATCH { product, option, text } → the wording of one option's piece of the
+  // prompt (Emoji, Name inside the sentence, a voice). text null → the built one.
+  if (body?.option !== undefined) {
+    if (!isProduct(product) || !isOptionPromptKey(body.option)) {
+      return NextResponse.json({ error: 'Unknown product or option' }, { status: 400 })
+    }
+    const text = body?.text == null ? null : String(body.text)
+    if (text && text.length > PROMPT_MAX) {
+      return NextResponse.json({ error: `Too long (max ${PROMPT_MAX} characters).` }, { status: 400 })
+    }
+    try {
+      await setOptionPrompt(product, body.option, text)
+      return NextResponse.json({ ok: true })
+    } catch (e) {
+      return NextResponse.json({ error: String(e) }, { status: 500 })
+    }
+  }
+  const category = String(body?.category ?? '')
+  if (!isProduct(product) || !isLinkCategory(category)) {
+    return NextResponse.json({ error: 'Unknown product or audience' }, { status: 400 })
+  }
+  const prompt = body?.prompt == null ? null : String(body.prompt)
+  if (prompt && prompt.length > PROMPT_MAX) {
+    return NextResponse.json({ error: `The prompt is too long (max ${PROMPT_MAX} characters).` }, { status: 400 })
+  }
+  try {
+    await setEditedPrompt(product, category, prompt)
+    return NextResponse.json({ ok: true, edited: !!(prompt && prompt.trim()) })
   } catch (e) {
     return NextResponse.json({ error: String(e) }, { status: 500 })
   }

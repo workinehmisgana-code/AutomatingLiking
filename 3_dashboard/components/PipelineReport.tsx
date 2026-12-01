@@ -74,7 +74,7 @@ function summarise(stage: string, d: Record<string, unknown>): string {
     case 'categorise':
       return `${fmt(d.processed)} link(s) sorted`
     case 'recluster':
-      return `${fmt(d.scored)} of ${fmt(d.total)} link(s) rescored`
+      return d.queued ? `rescore of ${fmt(d.total)} link(s) queued` : `${fmt(d.scored)} of ${fmt(d.total)} link(s) rescored`
     default:
       return JSON.stringify(d).slice(0, 90)
   }

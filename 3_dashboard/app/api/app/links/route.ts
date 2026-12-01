@@ -147,7 +147,7 @@ export async function GET(req: NextRequest) {
     return NextResponse.json({
       removalMode: true,
       removals,
-      message: `Remove your comment from ${removals.length} link(s) before you get new links.`,
+      message: `Remove your comment from ${removals.length} link(s) before you get new links. Your payment will not be reduced for the comments you remove.`,
       count: 0,
       links: [],
     })

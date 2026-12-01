@@ -50,7 +50,11 @@ function ensureTable(): Promise<void> {
          CREATE INDEX IF NOT EXISTS comment_removal_pending ON comment_removal (user_id) WHERE done_at IS NULL;
          -- The TikTok username that posted the comment (from the admin's list),
          -- checked alongside the handle on their profile.
-         ALTER TABLE comment_removal ADD COLUMN IF NOT EXISTS handle TEXT;`
+         ALTER TABLE comment_removal ADD COLUMN IF NOT EXISTS handle TEXT;
+         -- Who ran the last check ('worker' = they tapped Removed, 'admin' = the
+         -- admin's Check button or the sweep), and why it could not decide.
+         ALTER TABLE comment_removal ADD COLUMN IF NOT EXISTS checked_by TEXT;
+         ALTER TABLE comment_removal ADD COLUMN IF NOT EXISTS check_note TEXT;`
       )
       .then(() => undefined)
       .catch((e) => {
@@ -183,6 +187,10 @@ export interface RemovalRow {
   doneHow: string | null
   checkedAt: string | null
   stillText: string | null
+  /** 'worker' (they tapped Removed) or 'admin' (Check button / sweep). */
+  checkedBy: string | null
+  /** The last check could not decide: why. */
+  checkNote: string | null
 }
 
 /** Everything, newest first — the admin page. */
@@ -191,7 +199,7 @@ export async function listRemovals(): Promise<RemovalRow[]> {
   const { rows } = await pool.query<{
     id: string; user_id: string; name: string | null; auth_name: string | null; tiktok_url: string | null
     url: string; match_text: string | null; created_at: Date; done_at: Date | null; done_how: string | null
-    checked_at: Date | null; still_text: string | null
+    checked_at: Date | null; still_text: string | null; checked_by: string | null; check_note: string | null
   }>(
     `SELECT r.*, p.name, u.name AS auth_name, p.tiktok_url
        FROM comment_removal r
@@ -212,6 +220,8 @@ export async function listRemovals(): Promise<RemovalRow[]> {
     doneHow: r.done_how,
     checkedAt: r.checked_at?.toISOString() ?? null,
     stillText: r.still_text,
+    checkedBy: r.checked_by,
+    checkNote: r.check_note,
   }))
 }
 
@@ -314,25 +324,38 @@ async function lookOnVideo(
 }
 
 /** Write what a look found onto the row. Returns true when it is now done. */
-async function record(id: number, look: Look, verifiedRead: boolean): Promise<boolean> {
+async function record(id: number, look: Look, verifiedRead: boolean, by: 'worker' | 'admin'): Promise<boolean> {
   if (look.state === 'found') {
     // Still (or again) there: on their list, whatever was said before.
     await pool.query(
-      `UPDATE comment_removal SET checked_at = now(), still_text = $2, done_at = NULL, done_how = NULL
+      `UPDATE comment_removal SET checked_at = now(), still_text = $2, done_at = NULL, done_how = NULL,
+              checked_by = $3, check_note = NULL
         WHERE id = $1`,
-      [id, look.text]
+      [id, look.text, by]
     )
     return false
   }
   if (look.state === 'gone') {
     await pool.query(
-      `UPDATE comment_removal SET done_at = COALESCE(done_at, now()), done_how = $2, checked_at = now(), still_text = NULL
+      `UPDATE comment_removal SET done_at = COALESCE(done_at, now()), done_how = $2, checked_at = now(), still_text = NULL,
+              checked_by = $3, check_note = NULL
         WHERE id = $1`,
-      [id, verifiedRead ? 'verified' : 'worker']
+      [id, verifiedRead ? 'verified' : 'worker', by]
     )
     return true
   }
+  // Could not decide: say so on the row, and leave what was known before.
+  await pool.query(
+    'UPDATE comment_removal SET checked_at = now(), checked_by = $2, check_note = $3 WHERE id = $1',
+    [id, by, look.why]
+  )
   return false
+}
+
+/** Can this link's comments be read at all (so "not there" means removed)? */
+function readableUrl(url: string): boolean {
+  const p = platformOfUrl(url)
+  return p === 'tiktok' || (p === 'youtube' && youtubeEnabled()) || (p === 'reddit' && redditEnabled())
 }
 
 /**
@@ -354,10 +377,8 @@ export async function checkRemoval(userId: string, id: number): Promise<RemovalC
   if (row.done_at) return { done: true, verified: true, stillText: null, remaining: await remainingNow() }
 
   const look = await lookOnVideo(userId, row)
-  const readable = platformOfUrl(row.url) === 'tiktok' ||
-    (platformOfUrl(row.url) === 'youtube' && youtubeEnabled()) ||
-    (platformOfUrl(row.url) === 'reddit' && redditEnabled())
-  const done = await record(id, look, readable)
+  const readable = readableUrl(row.url)
+  const done = await record(id, look, readable, 'worker')
   return {
     done,
     verified: done && readable,
@@ -383,23 +404,33 @@ export interface SweepResult {
  * worker's word, which go back on their list.
  */
 export async function sweepRemovals(
-  opts: { concurrency?: number; onProgress?: (done: number, total: number) => void } = {}
+  opts: {
+    /** Only these rows (the admin's Check buttons), whatever their state. Default: every open TikTok row. */
+    ids?: number[]
+    concurrency?: number
+    onProgress?: (done: number, total: number) => void
+  } = {}
 ): Promise<SweepResult> {
   await ensureTable()
-  const { rows } = await pool.query<{
-    id: string; user_id: string; url: string; match_text: string | null; handle: string | null; done_how: string | null
-  }>(
-    `SELECT id, user_id, url, match_text, handle, done_how FROM comment_removal
-      WHERE (done_at IS NULL OR done_how = 'worker') AND url ILIKE '%tiktok.com%'
-      ORDER BY id`
-  )
+  type Row = { id: string; user_id: string; url: string; match_text: string | null; handle: string | null; done_how: string | null }
+  const { rows } = opts.ids
+    ? await pool.query<Row>(
+        `SELECT id, user_id, url, match_text, handle, done_how FROM comment_removal
+          WHERE id = ANY($1::bigint[]) ORDER BY id`,
+        [opts.ids]
+      )
+    : await pool.query<Row>(
+        `SELECT id, user_id, url, match_text, handle, done_how FROM comment_removal
+          WHERE (done_at IS NULL OR done_how = 'worker') AND url ILIKE '%tiktok.com%'
+          ORDER BY id`
+      )
   const out: SweepResult = { checked: 0, stillThere: 0, gone: 0, unknown: 0, reopened: 0 }
   let next = 0
   const worker = async () => {
     while (next < rows.length) {
       const r = rows[next++]
       const look = await lookOnVideo(r.user_id, r).catch((): Look => ({ state: 'unknown', why: 'error' }))
-      await record(Number(r.id), look, true)
+      await record(Number(r.id), look, readableUrl(r.url), 'admin')
       out.checked++
       if (look.state === 'found') { out.stillThere++; if (r.done_how === 'worker') out.reopened++ }
       else if (look.state === 'gone') out.gone++

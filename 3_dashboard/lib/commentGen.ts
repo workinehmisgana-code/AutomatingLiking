@@ -19,7 +19,7 @@ import {
   type CommentVoice,
 } from './config'
 import { llmChat, llmTakesBigBatches } from './llm'
-import { buildAudiencePrompt } from './prompts'
+import { buildAudiencePrompt, fillEditedPrompt } from './prompts'
 import { COMMENTS } from './comments'
 import { audiencesForProduct } from './config'
 import { copyForProduct, SHARED_JARGON, rewriteUser } from './prompts'
@@ -30,6 +30,8 @@ import {
   saveCategoryComments,
   acquireCategoryLock,
   releaseCategoryLock,
+  getEditedPrompt,
+  getOptionPrompts,
   type WordBand,
 } from './db'
 
@@ -577,8 +579,15 @@ export async function callGroqForAudience(
   category: LinkCategory,
   base: string[],
   band: WordBand,
-  style: CommentStyle
+  style: CommentStyle,
+  /** False to ignore the admin's edited prompt — the control center's Comment
+   *  tab asks for a style of its own, which only the built prompt can follow. */
+  useEdited: boolean | 'options' = true
 ): Promise<string[]> {
+  // THE ADMIN'S OWN WORDING, when one is saved for this audience (Comments page
+  // → Prompt for this audience → Edit). Read once here and passed down.
+  const edited = useEdited === true ? await getEditedPrompt(product, category).catch(() => null) : null
+  if (edited) return callWithSystem(product, base, band, style, fillEditedPrompt(edited, product, band, style))
   // "NAME INSIDE THE SENTENCE" MIXED is an instruction to the model, not a
   // finishing touch, so it cannot be decided comment by comment afterwards:
   // the batch is written in two halves, one told to use it and one not.
@@ -586,8 +595,8 @@ export async function callGroqForAudience(
     const rest = (style.mix ?? []).filter((f) => f !== 'inSentence')
     const half = Math.ceil(base.length / 2)
     const parts = await Promise.allSettled([
-      callGroqForAudience(product, category, base.slice(0, half), band, { ...style, inSentence: true, mix: rest }),
-      callGroqForAudience(product, category, base.slice(half), band, { ...style, inSentence: false, mix: rest }),
+      callGroqForAudience(product, category, base.slice(0, half), band, { ...style, inSentence: true, mix: rest }, 'options'),
+      callGroqForAudience(product, category, base.slice(half), band, { ...style, inSentence: false, mix: rest }, 'options'),
     ])
     const got = parts.flatMap((p) => (p.status === 'fulfilled' ? p.value : []))
     if (got.length === 0) {
@@ -607,9 +616,21 @@ export async function callGroqForAudience(
   // comes back anyway â€” including stripping quotes the model adds by itself,
   // which inside a JSON string is also an escaping hazard, and
   // json_validate_failed is how that used to show up.
-  const mention = productWords(product, style.splitBrand)
+  // The options' own wording, where the admin rewrote it — not for the control
+  // center's Comment tab (useEdited false), which asks for a style of its own.
+  const options = useEdited ? await getOptionPrompts(product).catch(() => ({})) : {}
+  return callWithSystem(product, base, band, style, buildAudiencePrompt(product, category, band, style, options))
+}
+
+/** One model call with this system prompt, the batch's lines as the user turn. */
+async function callWithSystem(
+  product: Product,
+  base: string[],
+  band: WordBand,
+  style: CommentStyle,
+  system: string
+): Promise<string[]> {
   const targets = targetLengths(base.length, band)
-  const system = buildAudiencePrompt(product, category, band, style)
 
   const items = base.map((text, i) => ({ text, words: targets[i] }))
   const user = rewriteUser(items)
@@ -811,4 +832,71 @@ export async function getFreshCategoryComments(
   }
   // Never generated, and generating it just now did not work either.
   return { comments: [], generatedAt: null }
+}
+
+// ── A COMMENT IN A STYLE THE CALLER PICKS (the control center's Comment tab) ──
+//
+// The four switches of the Comments page, chosen per request instead of read
+// from the product: emoji, split the brand, name inside the sentence, quote the
+// brand. "Name inside the sentence" is an instruction to the model, so it cannot
+// be put on afterwards: comments are WRITTEN in the chosen style, a batch at a
+// time, and handed out one by one from a short-lived cache (per server
+// instance) so a session of twenty links costs one model call, not twenty.
+
+export interface StylePick {
+  emoji: boolean
+  splitBrand: boolean
+  quoteBrand: boolean
+  inSentence: boolean
+}
+
+const STYLED_TTL_MS = 30 * 60 * 1000
+const styledCache = new Map<string, { at: number; comments: string[] }>()
+
+/** A stored comment re-dressed in the chosen style: the name's form and the emoji. */
+export function restyleComment(text: string, product: Product, pick: StylePick): string {
+  const style: CommentStyle = { ...DEFAULT_COMMENT_STYLE, ...pick, mix: [], linkAware: false }
+  let s = canonicaliseMention(text, product, style) ?? text
+  const n = countEmoji(s)
+  if (!pick.emoji) s = n > 0 ? stripEmoji(s) : s
+  else if (n === 0) s = s + ' ' + VIBES[Math.floor(Math.random() * VIBES.length)]
+  return s
+}
+
+/**
+ * One comment for this product and audience, written in the picked style.
+ * `styled` is false when the model could not be reached and a stored comment was
+ * re-dressed instead — right for the emoji and the name's form, but not written
+ * with the name inside the sentence.
+ */
+export async function commentInStyle(
+  product: Product,
+  category: LinkCategory,
+  pick: StylePick
+): Promise<{ comment: string; styled: boolean } | null> {
+  const key = [product, category, +pick.emoji, +pick.splitBrand, +pick.quoteBrand, +pick.inSentence].join('|')
+  const take = (list: string[]): string => list.splice(Math.floor(Math.random() * list.length), 1)[0]
+  const hit = styledCache.get(key)
+  if (hit && Date.now() - hit.at < STYLED_TTL_MS && hit.comments.length > 0) {
+    return { comment: take(hit.comments), styled: true }
+  }
+  const base = baseComments(product)
+  if (base.length > 0) {
+    try {
+      const { band, style } = await settingsFor(product)
+      const want: CommentStyle = { ...style, ...pick, mix: [], linkAware: false }
+      const big = await llmTakesBigBatches().catch(() => false)
+      const fresh = await callGroqForAudience(product, category, sample(base, batchSize(band, big)), band, want, false)
+      if (fresh.length > 0) {
+        styledCache.set(key, { at: Date.now(), comments: fresh })
+        return { comment: take(fresh), styled: true }
+      }
+    } catch {
+      /* the stored set below */
+    }
+  }
+  const { comments } = await getFreshCategoryComments(product, category).catch(() => ({ comments: [] as string[] }))
+  const clean = comments.map((c) => String(c || '').trim()).filter(Boolean)
+  if (clean.length === 0) return null
+  return { comment: restyleComment(clean[Math.floor(Math.random() * clean.length)], product, pick), styled: false }
 }

@@ -643,6 +643,123 @@ export async function getTiktokVerifyList(): Promise<
     .filter((r) => r.sampleUrls.length > 0)
 }
 
+// ── How fast each user moves to the next link ────────────────────────────────
+//
+// The gap between two consecutive links SERVED to one user — how long they spend
+// on a link before tapping Next. Kept as a running sum per user per day
+// (Addis Ababa days, like pay), so the daily average is total_ms / gaps and no
+// query ever has to walk clicked_link to work it out.
+//
+// THE GAP. The app measures it on the phone (tap to tap) and sends gap_ms with
+// the click; an older app sends nothing, and the server's own time since this
+// user's last served link is used instead.
+//
+// A BREAK IS NOT A GAP. A user who stops for lunch would otherwise drag the
+// average up by an hour; anything over LINK_PACE_BREAK_MS is counted as a break
+// and left out of the average.
+
+export const LINK_PACE_BREAK_MS = 20 * 60_000
+const LINK_PACE_TZ = 'Africa/Addis_Ababa'
+
+let paceEnsured: Promise<void> | null = null
+function ensureLinkPaceTables(): Promise<void> {
+  if (!paceEnsured) {
+    paceEnsured = pool
+      .query(`
+        CREATE TABLE IF NOT EXISTS link_pace_last (
+          user_id   TEXT PRIMARY KEY,
+          served_at TIMESTAMPTZ NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS link_pace_daily (
+          user_id    TEXT NOT NULL,
+          day        DATE NOT NULL,
+          -- Gaps that went into the average, and their total.
+          gaps       INTEGER NOT NULL DEFAULT 0,
+          total_ms   BIGINT NOT NULL DEFAULT 0,
+          min_ms     BIGINT,
+          max_ms     BIGINT,
+          -- Gaps longer than LINK_PACE_BREAK_MS, kept out of the average.
+          breaks     INTEGER NOT NULL DEFAULT 0,
+          updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+          PRIMARY KEY (user_id, day)
+        );
+      `)
+      .then(() => undefined)
+      .catch((e) => {
+        paceEnsured = null
+        throw e
+      })
+  }
+  return paceEnsured
+}
+
+/**
+ * Note one link served to this user. `clientGapMs` is the phone's own tap-to-tap
+ * time, when the app sent one. Returns the gap that was counted (null for the
+ * user's first link ever, or a break).
+ */
+export async function recordLinkPace(userId: string, clientGapMs: number | null): Promise<number | null> {
+  await ensureLinkPaceTables()
+  // The previous served time, read and replaced in one statement: the subquery
+  // in RETURNING sees the row as it was before this statement.
+  const { rows } = await pool.query<{ prev_ms: string | null }>(
+    `INSERT INTO link_pace_last AS l (user_id, served_at) VALUES ($1, now())
+     ON CONFLICT (user_id) DO UPDATE SET served_at = now()
+     RETURNING (SELECT (extract(epoch FROM now() - p.served_at) * 1000)::bigint
+                  FROM link_pace_last p WHERE p.user_id = $1) AS prev_ms`,
+    [userId]
+  )
+  const serverGap = rows[0]?.prev_ms == null ? null : Number(rows[0].prev_ms)
+  const valid = (g: number | null): g is number => g !== null && Number.isFinite(g) && g > 0
+  const gap = valid(clientGapMs) ? Math.round(clientGapMs) : valid(serverGap) ? serverGap : null
+  if (gap === null) return null
+  const isBreak = gap > LINK_PACE_BREAK_MS
+  await pool.query(
+    `INSERT INTO link_pace_daily (user_id, day, gaps, total_ms, min_ms, max_ms, breaks)
+     VALUES ($1, (now() AT TIME ZONE $2)::date, $3, $4, $5, $5, $6)
+     ON CONFLICT (user_id, day) DO UPDATE SET
+       gaps     = link_pace_daily.gaps + EXCLUDED.gaps,
+       total_ms = link_pace_daily.total_ms + EXCLUDED.total_ms,
+       min_ms   = LEAST(link_pace_daily.min_ms, EXCLUDED.min_ms),
+       max_ms   = GREATEST(link_pace_daily.max_ms, EXCLUDED.max_ms),
+       breaks   = link_pace_daily.breaks + EXCLUDED.breaks,
+       updated_at = now()`,
+    [userId, LINK_PACE_TZ, isBreak ? 0 : 1, isBreak ? 0 : gap, isBreak ? null : gap, isBreak ? 1 : 0]
+  )
+  return isBreak ? null : gap
+}
+
+export interface LinkPaceDay {
+  day: string
+  /** Average seconds between consecutive links that day (breaks left out). */
+  avgSec: number | null
+  gaps: number
+  minSec: number | null
+  maxSec: number | null
+  breaks: number
+}
+
+/** One user's daily averages, newest day first. */
+export async function getUserLinkPace(userId: string, days = 30): Promise<LinkPaceDay[]> {
+  await ensureLinkPaceTables()
+  const { rows } = await pool.query<{
+    day: string; gaps: number; total_ms: string; min_ms: string | null; max_ms: string | null; breaks: number
+  }>(
+    `SELECT day::text AS day, gaps, total_ms, min_ms, max_ms, breaks
+       FROM link_pace_daily WHERE user_id = $1 ORDER BY day DESC LIMIT $2`,
+    [userId, days]
+  )
+  const sec = (ms: string | number | null) => (ms == null ? null : Math.round(Number(ms) / 100) / 10)
+  return rows.map((r) => ({
+    day: r.day,
+    avgSec: r.gaps > 0 ? sec(Number(r.total_ms) / r.gaps) : null,
+    gaps: r.gaps,
+    minSec: sec(r.min_ms),
+    maxSec: sec(r.max_ms),
+    breaks: r.breaks,
+  }))
+}
+
 // Every link a user has clicked (opened), newest first — for the admin viewer.
 export async function getUserClicks(
   userId: string,
@@ -3046,11 +3163,24 @@ const NOT_BLOCKED = `
  * Links a user opened on one day (UTC) whose comments can be read — TikTok, plus
  * YouTube and Reddit when their keys are set (lib/platformComments) — newest first.
  */
+/**
+ * NOT A LINK THE ADMIN TOLD THEM TO DELETE THEIR COMMENT FROM (lib/commentRemoval).
+ * Those comments are gone because we asked, so the comment check must not count
+ * them as missing — no pause, no block, and the worker is told their pay is not
+ * reduced. `userParam` is the SQL placeholder holding the user id ($1).
+ * (comment_removal is created by lib/commentRemoval; it exists in the database.)
+ */
+function notRemovalSql(col: string, userParam = '$1'): string {
+  return `NOT EXISTS (SELECT 1 FROM comment_removal x
+            WHERE x.user_id = ${userParam} AND x.url = ${col})`
+}
+
 export async function getClickedOnDay(userId: string, day: string): Promise<string[]> {
   await ensureClickedTable()
   const { rows } = await pool.query<{ url: string }>(
     `SELECT url FROM clicked_link
       WHERE user_id = $1 AND clicked_at::date = $2::date AND ${verifiableUrlSql('url')}
+        AND ${notRemovalSql('url')}
       -- url breaks ties so the order is identical on every call. The day cap
       -- picks links by position, and a wobbling order would pick a different
       -- hundred each pass and defeat the resume ledger.
@@ -4175,6 +4305,7 @@ export async function getRecentClickedLinks(
     `SELECT url, clicked_at::date AS day
        FROM clicked_link
       WHERE user_id = $1 AND ${verifiableUrlSql('url')}
+        AND ${notRemovalSql('url')}
         AND (url NOT ILIKE '%tiktok.com%' OR clicked_at >= COALESCE(
               (SELECT tiktok_changed_at FROM user_profile WHERE user_id = $1),
               '-infinity'::timestamptz))
@@ -4218,7 +4349,7 @@ export async function getRecentJudgedRate(
        SELECT c.url, c.clicked_at::date AS day, c.clicked_at,
               row_number() OVER (ORDER BY c.clicked_at DESC) AS rn
          FROM clicked_link c
-        WHERE c.user_id = $1 AND ${verifiableUrlSql('c.url')}
+        WHERE c.user_id = $1 AND ${verifiableUrlSql('c.url')} AND ${notRemovalSql('c.url')}
      ),
      j AS (
        SELECT l.found, row_number() OVER (ORDER BY r.clicked_at DESC) AS jn
@@ -4254,7 +4385,7 @@ export async function getRecentJudgedByProduct(
        SELECT c.url, c.clicked_at::date AS day, c.product,
               row_number() OVER (ORDER BY c.clicked_at DESC) AS rn
          FROM clicked_link c
-        WHERE c.user_id = $1 AND ${verifiableUrlSql('c.url')}
+        WHERE c.user_id = $1 AND ${verifiableUrlSql('c.url')} AND ${notRemovalSql('c.url')}
      )
      SELECT r.product, count(*) AS judged, count(*) FILTER (WHERE l.found) AS found
        FROM r
@@ -6365,7 +6496,7 @@ export function ensureBlockedUserTable(): Promise<void> {
 // change): 'bank' → bank; 'tiktok' → TikTok; 'forever' → both. Email is always
 // stored (that's how sign-in is blocked). Signs them out immediately.
 /**
- * THREE AUTOMATIC BLOCKS, THEN FOREVER.
+ * AUTO_BLOCKS_BEFORE_FOREVER (lib/config) AUTOMATIC BLOCKS, THEN FOREVER.
  *
  * An automatic block is a TikTok block, and a TikTok block can be cleared by the
  * person themselves by entering another TikTok link — which is how the same
@@ -6379,7 +6510,9 @@ export function ensureBlockedUserTable(): Promise<void> {
  * guessing at them from old messages would punish people for rules that were
  * not in force.
  */
-export const AUTO_BLOCKS_BEFORE_FOREVER = 3
+// The number lives in lib/config, so the admin dashboard shows the same one.
+import { AUTO_BLOCKS_BEFORE_FOREVER } from './config'
+export { AUTO_BLOCKS_BEFORE_FOREVER }
 
 let ensuredAutoBlockEvents: Promise<unknown> | null = null
 function ensureAutoBlockEventTable() {
@@ -7447,6 +7580,26 @@ export function ensureCommentsTable(): Promise<void> {
           generated_at TIMESTAMPTZ,
           locked_at    TIMESTAMPTZ
         );
+        -- An admin's own wording for one product's one audience prompt. When a
+        -- row is here it is sent INSTEAD of the prompt built from the switches
+        -- (lib/prompts fillEditedPrompt); no row means the built one.
+        -- The admin's wording for one OPTION's piece of the prompt (Emoji, Name
+        -- inside the sentence, each voice), per product. lib/prompts
+        -- OPTION_PROMPT_KEYS. No row = the built wording.
+        CREATE TABLE IF NOT EXISTS comment_option_prompt (
+          product    TEXT NOT NULL,
+          key        TEXT NOT NULL,
+          text       TEXT NOT NULL,
+          updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+          PRIMARY KEY (product, key)
+        );
+        CREATE TABLE IF NOT EXISTS comment_prompt_edit (
+          product    TEXT NOT NULL,
+          category   TEXT NOT NULL,
+          prompt     TEXT NOT NULL,
+          updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+          PRIMARY KEY (product, category)
+        );
       `)
       .then(() => undefined)
       .catch((e) => {
@@ -7455,6 +7608,72 @@ export function ensureCommentsTable(): Promise<void> {
       })
   }
   return ensuredComments
+}
+
+/** The admin's wording for the options' prompt pieces, for one product. */
+export async function getOptionPrompts(product: string): Promise<Record<string, string>> {
+  await ensureCommentsTable()
+  const { rows } = await pool.query<{ key: string; text: string }>(
+    'SELECT key, text FROM comment_option_prompt WHERE product = $1',
+    [product]
+  )
+  const out: Record<string, string> = {}
+  for (const r of rows) out[r.key] = r.text
+  return out
+}
+
+/** Save one option's wording, or (null) go back to the built one. '' is kept:
+ *  it means "say nothing for this option". */
+export async function setOptionPrompt(product: string, key: string, text: string | null): Promise<void> {
+  await ensureCommentsTable()
+  if (text === null) {
+    await pool.query('DELETE FROM comment_option_prompt WHERE product = $1 AND key = $2', [product, key])
+    return
+  }
+  await pool.query(
+    `INSERT INTO comment_option_prompt (product, key, text, updated_at) VALUES ($1, $2, $3, now())
+     ON CONFLICT (product, key) DO UPDATE SET text = EXCLUDED.text, updated_at = now()`,
+    [product, key, text]
+  )
+}
+
+/** The admin's edited prompts for one product, by audience. */
+export async function getEditedPrompts(
+  product: string
+): Promise<Record<string, { prompt: string; updatedAt: string }>> {
+  await ensureCommentsTable()
+  const { rows } = await pool.query<{ category: string; prompt: string; updated_at: Date }>(
+    'SELECT category, prompt, updated_at FROM comment_prompt_edit WHERE product = $1',
+    [product]
+  )
+  const out: Record<string, { prompt: string; updatedAt: string }> = {}
+  for (const r of rows) out[r.category] = { prompt: r.prompt, updatedAt: new Date(r.updated_at).toISOString() }
+  return out
+}
+
+/** The edited prompt for one product's one audience, or null for the built one. */
+export async function getEditedPrompt(product: string, category: string): Promise<string | null> {
+  await ensureCommentsTable()
+  const { rows } = await pool.query<{ prompt: string }>(
+    'SELECT prompt FROM comment_prompt_edit WHERE product = $1 AND category = $2',
+    [product, category]
+  )
+  const p = rows[0]?.prompt
+  return p && p.trim() ? p : null
+}
+
+/** Save an edited prompt, or clear it (null / blank) to go back to the built one. */
+export async function setEditedPrompt(product: string, category: string, prompt: string | null): Promise<void> {
+  await ensureCommentsTable()
+  if (!prompt || !prompt.trim()) {
+    await pool.query('DELETE FROM comment_prompt_edit WHERE product = $1 AND category = $2', [product, category])
+    return
+  }
+  await pool.query(
+    `INSERT INTO comment_prompt_edit (product, category, prompt, updated_at) VALUES ($1, $2, $3, now())
+     ON CONFLICT (product, category) DO UPDATE SET prompt = EXCLUDED.prompt, updated_at = now()`,
+    [product, category, prompt]
+  )
 }
 
 /** Products with at least one comment written in their bank, any audience. */
@@ -10354,6 +10573,8 @@ export interface AdminData {
    *  Zero-filled, oldest first, and NOT scoped to the reset (it is a rolling
    *  window). `byProduct` holds the same days split by the click's product. */
   dailyClicks: { day: string; count: number }[]
+  /** New accounts per day over the same window (getDailySignups). */
+  dailySignups?: SignupDay[]
   dailyClicksByProduct: Record<string, { day: string; count: number }[]>
   /** The same days split by the PLATFORM stamped on each click. Separate
    *  from the product split: one says which product is advertised, the
@@ -11241,5 +11462,34 @@ export async function getAdminData(
 
   const autoUpdates = await getAutoUpdateTimes().catch(() => null)
   const payDays = await getRecentPayDays(10).catch(() => [] as PayDay[])
-  return { resetAt: resetAt.toISOString(), users: Array.from(byId.values()), ...aggregates, autoUpdates, payDays }
+  const dailySignups = await getDailySignups(ADMIN_DAILY_CLICK_DAYS).catch(() => [] as SignupDay[])
+  return { resetAt: resetAt.toISOString(), users: Array.from(byId.values()), ...aggregates, autoUpdates, payDays, dailySignups }
+}
+
+export interface SignupDay {
+  day: string
+  count: number
+  /** Who joined that day (profile name, else account name, else email), oldest first. */
+  names: string[]
+}
+
+/**
+ * New accounts per calendar day for the last `days` days, zero-filled, oldest
+ * first — the same days, on the same database clock, as the daily-clicks table.
+ * Every account counts, whatever happened to it since (blocked ones included).
+ */
+export async function getDailySignups(days: number): Promise<SignupDay[]> {
+  await ensureUserProfileTable()
+  const { rows } = await pool.query<{ day: string; n: number; names: string[] | null }>(
+    `SELECT d::date::text AS day,
+            COUNT(u.id)::int AS n,
+            array_agg(COALESCE(NULLIF(p.name, ''), NULLIF(u.name, ''), u.email) ORDER BY u."createdAt")
+              FILTER (WHERE u.id IS NOT NULL) AS names
+       FROM generate_series(CURRENT_DATE - ($1::int - 1), CURRENT_DATE, '1 day') d
+       LEFT JOIN "user" u ON u."createdAt"::date = d::date
+       LEFT JOIN user_profile p ON p.user_id = u.id
+      GROUP BY 1 ORDER BY 1`,
+    [Math.max(1, days)]
+  )
+  return rows.map((r) => ({ day: r.day, count: r.n, names: r.names ?? [] }))
 }

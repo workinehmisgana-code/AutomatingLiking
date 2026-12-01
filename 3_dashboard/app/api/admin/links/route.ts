@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { headers } from 'next/headers'
-import { list, put } from '@vercel/blob'
+import { deletePoolUrls, ensurePoolReady, markPoolChanged, poolCount } from '@/lib/poolStore'
 import { auth } from '@/lib/auth'
 import { isAdminEmail } from '@/lib/config'
 import { clearUnrelatedLink, blockLink, blockLinks, unblockLink } from '@/lib/db'
@@ -64,9 +64,6 @@ export async function POST(req: NextRequest) {
 // are unrelated to humanizers.
 export async function DELETE(req: NextRequest) {
   if (!(await requireAdmin())) return NextResponse.json({ error: 'Forbidden' }, { status: 403 })
-  if (!process.env.BLOB_READ_WRITE_TOKEN) {
-    return NextResponse.json({ error: 'Blob storage is not configured.' }, { status: 500 })
-  }
 
   let urls: string[] = []
   try {
@@ -80,23 +77,12 @@ export async function DELETE(req: NextRequest) {
   if (toDelete.size === 0) return NextResponse.json({ error: 'No urls given' }, { status: 400 })
 
   try {
-    const { blobs } = await list({ prefix: 'videos.json' })
-    if (!blobs.length) return NextResponse.json({ ok: true, removed: 0, count: 0 })
-    const res = await fetch(blobs[0].url, {
-      headers: { Authorization: `Bearer ${process.env.BLOB_READ_WRITE_TOKEN}` },
-      cache: 'no-store',
-    })
-    const data = (await res.json()) as Array<{ url?: unknown }>
-    const before = Array.isArray(data) ? data : []
-    const kept = before.filter((v) => !toDelete.has(String(v.url ?? '')))
-    const removed = before.length - kept.length
-
-    await put('videos.json', JSON.stringify(kept), {
-      access: 'public',
-      addRandomSuffix: false,
-      contentType: 'application/json',
-    })
-    return NextResponse.json({ ok: true, removed, count: kept.length })
+    // Straight out of the pool table; videos.json follows within a minute
+    // (lib/poolStore, /api/cron/pool).
+    await ensurePoolReady()
+    const removed = await deletePoolUrls(Array.from(toDelete))
+    if (removed > 0) await markPoolChanged()
+    return NextResponse.json({ ok: true, removed, count: await poolCount() })
   } catch (e) {
     return NextResponse.json({ error: `Failed to update links: ${String(e)}` }, { status: 500 })
   }

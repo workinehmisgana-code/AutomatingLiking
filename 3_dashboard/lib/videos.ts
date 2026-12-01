@@ -92,18 +92,37 @@ export function getPoolGenreIndex(): Promise<Map<string, string>> {
 
 async function loadVideosJsonUncached(): Promise<RawVideo[]> {
   try {
-    const { blobs } = await list({ prefix: 'videos.json' })
-    if (!blobs.length) return []
-    const res = await fetch(blobs[0].url, {
-      headers: { Authorization: `Bearer ${process.env.BLOB_READ_WRITE_TOKEN}` },
-      cache: 'no-store',
-    })
-    if (!res.ok) return []
-    const data = await res.json()
-    return Array.isArray(data) ? (data as RawVideo[]).map(repairRowPlatform) : []
+    return await fetchPoolRows()
   } catch {
     return []
   }
+}
+
+/**
+ * Download and parse videos.json — THE ONE PLACE THAT DOES, so every reader
+ * pays the same (smallest) memory for it.
+ *
+ * res.text() + JSON.parse, NOT res.json(). At 417k rows the file is 140 MB, and
+ * res.json() held ~300 MB more at its peak than this (measured 2026-12-01: rss
+ * 905 MB vs 611 MB right after the parse). On a 2 GB function that difference
+ * is what got /api/upload killed for running out of memory.
+ *
+ * Throws on a network error; [] when there is no file yet or it is not a list.
+ */
+export async function fetchPoolRows(): Promise<RawVideo[]> {
+  const { blobs } = await list({ prefix: 'videos.json' })
+  if (!blobs.length) return []
+  const res = await fetch(blobs[0].url, {
+    headers: { Authorization: `Bearer ${process.env.BLOB_READ_WRITE_TOKEN}` },
+    cache: 'no-store',
+  })
+  if (!res.ok) return []
+  let text: string | null = await res.text()
+  const data: unknown = JSON.parse(text)
+  text = null
+  if (!Array.isArray(data)) return []
+  for (const r of data) repairRowPlatform(r as RawVideo)
+  return data as RawVideo[]
 }
 
 // Which link URLs are retired, given the per-URL distinct-user click counts.

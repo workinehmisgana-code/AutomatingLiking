@@ -17,7 +17,15 @@ import {
   type TopListRank,
   type TopListSetting,
 } from '@/lib/config'
-import { buildAudiencePrompt } from '@/lib/prompts'
+import {
+  buildAudiencePrompt,
+  defaultOptionPrompt,
+  EDITED_PROMPT_PLACEHOLDERS,
+  OPTION_PROMPT_KEYS,
+  OPTION_PROMPT_LABELS,
+  type OptionPromptKey,
+  type OptionPrompts,
+} from '@/lib/prompts'
 import LlmModelPicker from '@/components/LlmModelPicker'
 
 /** One row of the measured list, as the settings endpoint returns it. */
@@ -68,6 +76,9 @@ interface AudienceSet {
   generatedAt: string | null
   /** The voices this set is REBUILT from, in the order they were added. */
   voices: string[]
+  /** The admin's own wording for this audience's prompt; null = built from the settings. */
+  editedPrompt?: string | null
+  editedAt?: string | null
 }
 
 // Why a set would be built from more than one batch. Long enough to be worth
@@ -128,6 +139,7 @@ export default function AdminProductComments({
   top,
   perCategory,
   products,
+  optionPrompts = {},
 }: {
   product: string
   wordMin: number
@@ -138,6 +150,8 @@ export default function AdminProductComments({
   perCategory: AudienceSet[]
   /** Every product, with its set size and whether it is being served. */
   products: { id: string; count: number; active: boolean }[]
+  /** The admin's wording for the options' prompt pieces, by key. */
+  optionPrompts?: Record<string, string>
 }) {
   const router = useRouter()
   const [msg, setMsg] = useState('')
@@ -398,6 +412,50 @@ export default function AdminProductComments({
     setSavingBand(false)
   }
 
+  // ── What each option tells the model, editable ─────────────────────────────
+  // Saved per product; lib/prompts buildAudiencePrompt puts the saved wording
+  // in place of the built one. optSaved is what is saved (and what the audience
+  // previews below use); optDraft is the box being typed in.
+  const [optSaved, setOptSaved] = useState<OptionPrompts>(optionPrompts as OptionPrompts)
+  const [optDraft, setOptDraft] = useState<Partial<Record<OptionPromptKey, string>>>({})
+  const [optOpen, setOptOpen] = useState(false)
+  const [optSaving, setOptSaving] = useState('')
+  const optValue = (k: OptionPromptKey) =>
+    optDraft[k] ?? optSaved[k] ?? defaultOptionPrompt(k, product as Product)
+  async function saveOption(k: OptionPromptKey, text: string | null) {
+    if (optSaving) return
+    setOptSaving(k)
+    setErr('')
+    setMsg('')
+    try {
+      const res = await fetch('/api/admin/comments', {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ product, option: k, text }),
+      })
+      const d = await res.json().catch(() => ({}))
+      if (!res.ok) { setErr(d?.error || 'Could not save.'); return }
+      setOptSaved((s) => {
+        const n = { ...s }
+        if (text === null) delete n[k]
+        else n[k] = text
+        return n
+      })
+      setOptDraft((s) => {
+        const n = { ...s }
+        delete n[k]
+        return n
+      })
+      setMsg(text === null
+        ? `${OPTION_PROMPT_LABELS[k]}: back to the built wording.`
+        : `${OPTION_PROMPT_LABELS[k]}: saved. It applies to the next regeneration.`)
+    } catch {
+      setErr('Network error while saving.')
+    } finally {
+      setOptSaving('')
+    }
+  }
+
   // ── The prompts, shown before generating ──────────────────────────────────
   //
   // One per audience, computed HERE from the switches as they stand, using the
@@ -410,7 +468,8 @@ export default function AdminProductComments({
       product as Product,
       category as LinkCategory,
       { min: Number(min) || wordMin, max: Number(max) || wordMax },
-      { emoji, splitBrand, quoteBrand, voice, inSentence, mix }
+      { emoji, splitBrand, quoteBrand, voice, inSentence, mix },
+      optSaved
     )
 
   // Which audience prompts are expanded. Collapsed by default: three of them
@@ -423,6 +482,48 @@ export default function AdminProductComments({
       else n.add(category)
       return n
     })
+
+  // ── Editing a prompt ──────────────────────────────────────────────────────
+  // A saved edit is sent INSTEAD of the built prompt when that audience is
+  // generated (lib/commentGen callGroqForAudience). Drafts are per audience;
+  // a category in `promptDraft` is being edited.
+  const [promptDraft, setPromptDraft] = useState<Record<string, string>>({})
+  const [promptSaving, setPromptSaving] = useState('')
+  const startEdit = (category: string, saved: string | null | undefined) =>
+    setPromptDraft((d) => ({ ...d, [category]: saved ?? audiencePrompt(category) }))
+  const stopEdit = (category: string) =>
+    setPromptDraft((d) => {
+      const n = { ...d }
+      delete n[category]
+      return n
+    })
+  async function savePrompt(category: string, prompt: string | null) {
+    if (promptSaving) return
+    if (prompt === null && !confirm(
+      'Go back to the prompt built from the settings?\n\nYour edited wording for this audience is deleted.'
+    )) return
+    setPromptSaving(category)
+    setErr('')
+    setMsg('')
+    try {
+      const res = await fetch('/api/admin/comments', {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ product, category, prompt }),
+      })
+      const d = await res.json().catch(() => ({}))
+      if (!res.ok) { setErr(d?.error || 'Could not save the prompt.'); return }
+      stopEdit(category)
+      setMsg(d.edited
+        ? 'Prompt saved. Regenerate (or Add batch) to write comments with it; the nightly rebuild uses it too.'
+        : 'Back to the built prompt.')
+      router.refresh()
+    } catch {
+      setErr('Network error while saving the prompt.')
+    } finally {
+      setPromptSaving('')
+    }
+  }
 
   // ── Dropping a comment you do not want ──────────────────────────────────────
   // Removed lines are remembered here and filtered out on the spot, so the list
@@ -960,6 +1061,92 @@ export default function AdminProductComments({
             />
             First comment on a link: &quot;{splitPreview(product)}&quot;, then {product}
           </label>
+          <button
+            type="button"
+            onClick={() => setOptOpen((o) => !o)}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-amber-500/40 bg-amber-500/10 px-2 py-1 text-xs text-amber-200 hover:bg-amber-500/20"
+            title="Edit the instruction each option sends to the model, for this product."
+          >
+            ✎ Edit the options&apos; prompts {optOpen ? '▴' : '▾'}
+            {Object.keys(optSaved).length > 0 && (
+              <span className="text-amber-300/80">· {Object.keys(optSaved).length} edited</span>
+            )}
+          </button>
+          {optOpen && (
+            <div className="basis-full mt-1 rounded-lg border border-zinc-800 bg-zinc-950/60 p-3 space-y-3">
+              <p className="text-[11px] text-zinc-500 leading-relaxed">
+                What each option tells the model when comments are written for {product}. Write{' '}
+                <code className="text-zinc-300">{'{name}'}</code> where the name goes (it becomes the
+                name as the switches write it) or <code className="text-zinc-300">{'{product}'}</code>{' '}
+                for the joined name. Only the wording of the options that are switched on is sent, and
+                it applies to the next regeneration. An option saved empty sends nothing.
+                <br />
+                Split the brand, Quote the brand and the first-comment rule are not in the prompt: they
+                are applied to each comment after the model writes it, so there is no wording to edit.
+                An audience whose whole prompt you edited below ignores these.
+              </p>
+              {OPTION_PROMPT_KEYS.map((k) => {
+                const saved = optSaved[k] !== undefined
+                const dirty = optDraft[k] !== undefined && optDraft[k] !== (optSaved[k] ?? defaultOptionPrompt(k, product as Product))
+                const inUse =
+                  k === 'emoji_on' ? emoji || mix.includes('emoji')
+                  : k === 'emoji_off' ? !emoji || mix.includes('emoji')
+                  : k === 'in_sentence' ? inSentence || mix.includes('inSentence')
+                  : k === `voice_${voice}`
+                return (
+                  <div key={k}>
+                    <div className="flex items-center gap-2 text-xs">
+                      <span className="text-zinc-200">{OPTION_PROMPT_LABELS[k]}</span>
+                      {saved && (
+                        <span className="rounded bg-amber-500/15 border border-amber-500/40 px-1 text-[10px] text-amber-300">
+                          edited
+                        </span>
+                      )}
+                      <span className={`text-[10px] ${inUse ? 'text-emerald-400' : 'text-zinc-600'}`}>
+                        {inUse ? 'in use with the settings above' : 'not in use right now'}
+                      </span>
+                    </div>
+                    <textarea
+                      value={optValue(k)}
+                      onChange={(e) => setOptDraft((d) => ({ ...d, [k]: e.target.value }))}
+                      spellCheck={false}
+                      rows={k.startsWith('emoji') ? 2 : 5}
+                      className="mt-1 w-full text-[11px] font-mono leading-relaxed text-zinc-300 bg-zinc-950 border border-zinc-800 rounded-lg px-2.5 py-2 focus:outline-none focus:border-amber-500/60"
+                    />
+                    <div className="mt-1 flex flex-wrap gap-2">
+                      <button
+                        type="button"
+                        onClick={() => void saveOption(k, optValue(k))}
+                        disabled={optSaving !== '' || !dirty}
+                        className="text-[11px] text-white bg-emerald-600 hover:bg-emerald-500 rounded px-2 py-0.5 disabled:opacity-40"
+                      >
+                        {optSaving === k ? 'Saving…' : 'Save'}
+                      </button>
+                      {optDraft[k] !== undefined && (
+                        <button
+                          type="button"
+                          onClick={() => setOptDraft((d) => { const n = { ...d }; delete n[k]; return n })}
+                          className="text-[11px] text-zinc-400 hover:text-zinc-100 border border-zinc-700 rounded px-2 py-0.5"
+                        >
+                          Cancel
+                        </button>
+                      )}
+                      {saved && (
+                        <button
+                          type="button"
+                          onClick={() => void saveOption(k, null)}
+                          disabled={optSaving !== ''}
+                          className="text-[11px] text-zinc-400 hover:text-red-300 border border-zinc-700 rounded px-2 py-0.5 disabled:opacity-40"
+                        >
+                          use the built wording again
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                )
+              })}
+            </div>
+          )}
           {/* The voice is a choice of three, not a switch: they are three
               different things for a comment to BE, and only one applies. */}
           <label className="flex items-center gap-1.5 text-xs text-zinc-300">
@@ -1232,7 +1419,7 @@ export default function AdminProductComments({
         </p>
 
         <div className="space-y-4">
-          {perCategory.map(({ category, comments: list, generatedAt: at, voices }) => {
+          {perCategory.map(({ category, comments: list, generatedAt: at, voices, editedPrompt, editedAt }) => {
             const meta = AUDIENCE[category] ?? { label: category, hint: '', tone: 'text-zinc-300' }
             const lens = list.map((c) => c.trim().split(/\s+/).filter(Boolean).length)
             const band = lens.length
@@ -1335,37 +1522,124 @@ export default function AdminProductComments({
                   >
                     <span className="text-[11px] text-zinc-400">
                       ✎ Prompt for this audience
-                      <span className="text-zinc-600 ml-1.5">
-                        built from the settings above
-                      </span>
+                      {editedPrompt ? (
+                        <span className="ml-1.5 rounded bg-amber-500/15 border border-amber-500/40 px-1 text-amber-300">
+                          edited by you
+                        </span>
+                      ) : (
+                        <span className="text-zinc-600 ml-1.5">built from the settings above</span>
+                      )}
                     </span>
                     <span className="text-zinc-500 text-[11px]">
                       {audPromptOpen.has(category) ? '▴' : '▾'}
                     </span>
                   </button>
-                  {audPromptOpen.has(category) && (
-                    <div className="px-3 pb-3">
-                      <p className="text-[11px] text-zinc-500 mb-1.5 leading-relaxed">
-                        Exactly what is sent when you regenerate this set. Read-only — the
-                        audience angle is fixed; the rest follows the settings above, so
-                        changing the voice or word range rewrites this too.
-                      </p>
-                      <textarea
-                        readOnly
-                        value={audiencePrompt(category)}
-                        spellCheck={false}
-                        rows={12}
-                        className="w-full text-[11px] font-mono leading-relaxed text-zinc-300 bg-zinc-950 border border-zinc-800 rounded-lg px-2.5 py-2 focus:outline-none"
-                      />
-                      <button
-                        type="button"
-                        onClick={() => void navigator.clipboard?.writeText(audiencePrompt(category))}
-                        className="mt-1.5 text-[11px] text-zinc-400 hover:text-zinc-100 border border-zinc-700 rounded px-2 py-0.5"
-                      >
-                        copy
-                      </button>
-                    </div>
-                  )}
+                  {audPromptOpen.has(category) && (() => {
+                    const draft = promptDraft[category]
+                    const editing = draft !== undefined
+                    const shown = editing ? draft : (editedPrompt ?? audiencePrompt(category))
+                    return (
+                      <div className="px-3 pb-3">
+                        <p className="text-[11px] text-zinc-500 mb-1.5 leading-relaxed">
+                          {editing ? (
+                            <>
+                              Edit the wording, then Save. It is sent instead of the built prompt
+                              whenever this audience is generated (Regenerate, Add batch and the
+                              nightly rebuild). You can write{' '}
+                              {EDITED_PROMPT_PLACEHOLDERS.map((p, i) => (
+                                <span key={p}>
+                                  <code className="text-zinc-300">{p}</code>
+                                  {i < EDITED_PROMPT_PLACEHOLDERS.length - 1 ? ', ' : ''}
+                                </span>
+                              ))}{' '}
+                              — the joined name, the name as the switches write it, and the word
+                              range — and they are filled in when it is sent. If you take out the
+                              JSON line at the end it is put back, or the reply could not be read.
+                            </>
+                          ) : editedPrompt ? (
+                            <>
+                              Your edited prompt — sent instead of the built one
+                              {editedAt ? ` (saved ${new Date(editedAt).toLocaleString()})` : ''}.
+                              The voice and the style switches no longer change its wording; the
+                              word range and the emoji / name checks still apply to what comes back.
+                            </>
+                          ) : (
+                            <>
+                              Exactly what is sent when you regenerate this set, built from the
+                              settings above — changing the voice or word range rewrites it. Press
+                              Edit to write your own.
+                            </>
+                          )}
+                        </p>
+                        <textarea
+                          readOnly={!editing}
+                          value={shown}
+                          onChange={(e) => setPromptDraft((d) => ({ ...d, [category]: e.target.value }))}
+                          spellCheck={false}
+                          rows={editing ? 18 : 12}
+                          className={`w-full text-[11px] font-mono leading-relaxed text-zinc-300 bg-zinc-950 border rounded-lg px-2.5 py-2 focus:outline-none ${
+                            editing ? 'border-amber-500/60' : 'border-zinc-800'
+                          }`}
+                        />
+                        <div className="mt-1.5 flex flex-wrap items-center gap-2">
+                          {editing ? (
+                            <>
+                              <button
+                                type="button"
+                                onClick={() => void savePrompt(category, draft)}
+                                disabled={promptSaving !== '' || !draft.trim()}
+                                className="text-[11px] text-white bg-emerald-600 hover:bg-emerald-500 rounded px-2 py-0.5 disabled:opacity-40"
+                              >
+                                {promptSaving === category ? 'Saving…' : 'Save prompt'}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => stopEdit(category)}
+                                disabled={promptSaving !== ''}
+                                className="text-[11px] text-zinc-400 hover:text-zinc-100 border border-zinc-700 rounded px-2 py-0.5"
+                              >
+                                Cancel
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setPromptDraft((d) => ({ ...d, [category]: audiencePrompt(category) }))}
+                                disabled={promptSaving !== ''}
+                                title="Put the prompt built from the current settings back in the box (not saved until you press Save)."
+                                className="text-[11px] text-zinc-400 hover:text-zinc-100 border border-zinc-700 rounded px-2 py-0.5"
+                              >
+                                start from the built prompt
+                              </button>
+                            </>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => startEdit(category, editedPrompt)}
+                              className="text-[11px] text-white bg-amber-600 hover:bg-amber-500 rounded px-2 py-0.5"
+                            >
+                              Edit
+                            </button>
+                          )}
+                          {editedPrompt && !editing && (
+                            <button
+                              type="button"
+                              onClick={() => void savePrompt(category, null)}
+                              disabled={promptSaving !== ''}
+                              className="text-[11px] text-zinc-400 hover:text-red-300 border border-zinc-700 rounded px-2 py-0.5 disabled:opacity-40"
+                            >
+                              {promptSaving === category ? 'Saving…' : 'use the built prompt again'}
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => void navigator.clipboard?.writeText(shown)}
+                            className="text-[11px] text-zinc-400 hover:text-zinc-100 border border-zinc-700 rounded px-2 py-0.5"
+                          >
+                            copy
+                          </button>
+                        </div>
+                      </div>
+                    )
+                  })()}
                 </div>
                 {list.length === 0 ? (
                   <div className="p-4 text-xs text-zinc-600">

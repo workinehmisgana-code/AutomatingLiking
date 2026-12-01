@@ -19,8 +19,10 @@ export async function GET() {
       headers: { Authorization: `Bearer ${process.env.BLOB_READ_WRITE_TOKEN}` },
       cache: 'no-store',
     })
-    const data = await res.json()
-    return NextResponse.json(data)
+    // Streamed straight through: parsing 140 MB only to print it again is
+    // most of a function's memory for nothing.
+    if (!res.ok || !res.body) return NextResponse.json([])
+    return new NextResponse(res.body, { headers: { 'Content-Type': 'application/json' } })
   } catch {
     return NextResponse.json({ error: 'Failed to load data' }, { status: 500 })
   }
