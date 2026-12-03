@@ -70,7 +70,7 @@ export default function OurRatioRetire() {
         >
           {pct > 0
             ? `on · ${retired.toLocaleString()} link(s) retired now` +
-              (minComments > 0 ? ` · min ${minComments.toLocaleString()} comments` : '')
+              (minComments > 0 ? ` · at least ${minComments.toLocaleString()} of ours` : '')
             : 'off'}
         </span>
       </div>
@@ -89,7 +89,7 @@ export default function OurRatioRetire() {
         />
         <span>% or more of its comments</span>
         <span className="font-semibold text-amber-300">AND</span>
-        <span>it has at least</span>
+        <span>at least</span>
         <input
           type="number"
           inputMode="numeric"
@@ -100,7 +100,7 @@ export default function OurRatioRetire() {
           disabled={busy}
           className="w-20 bg-zinc-950 border border-zinc-700 rounded px-1.5 py-0.5 text-center text-zinc-100 tabular-nums disabled:opacity-50"
         />
-        <span>comments in total</span>
+        <span>of its comments are our products&apos;</span>
         <button
           type="button"
           onClick={() => void save(Number(draft))}
@@ -124,10 +124,10 @@ export default function OurRatioRetire() {
       <p className="text-[11px] text-zinc-600 mt-1.5">
         Counted from the comment scan: our comments found on the video over the comment count
         TikTok reports. A link that has not been scanned yet is not affected. Works alongside the
-        click quota — a link retires on whichever comes first. 0 % turns it off. The comment
-        minimum counts every comment on the video, ours included (0 = no minimum): a link with
-        fewer stays in circulation whatever its share, so a small section is not retired by one or
-        two of ours.
+        click quota — a link retires on whichever comes first. 0 % turns it off. The minimum is
+        how many of our products&apos; comments the scan must have found on the video (0 = no
+        minimum): a link with fewer of ours stays in circulation whatever its share, so a small
+        section is not retired by one or two of ours.
       </p>
     </div>
   )

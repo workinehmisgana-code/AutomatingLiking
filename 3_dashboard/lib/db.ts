@@ -3592,10 +3592,10 @@ export async function setOurRatioRetirePct(v: unknown): Promise<number> {
 }
 
 /**
- * The second half of the ratio rule, joined by AND: the video's comment section
- * must hold at least this many comments (all of them, ours included) before the
- * share can retire it. 0 = no minimum. Without one, a video with 3 comments, 2
- * of them ours, retires at 67% — a tiny section is crowded by a single comment.
+ * The second half of the ratio rule, joined by AND: at least this many of OUR
+ * products' comments must have been found on the video before the share can
+ * retire it. 0 = no minimum. Without one, a video with 3 comments, 2 of them
+ * ours, retires at 67% — two comments of ours retire a small section.
  */
 export async function getOurRatioMinComments(): Promise<number> {
   const n = Math.round(Number(await getAppState('our_ratio_retire_min_comments').catch(() => null)))
@@ -3611,10 +3611,10 @@ export async function setOurRatioMinComments(v: unknown): Promise<number> {
 }
 
 /**
- * Links whose scanned comments are at least `pct`% ours AND whose comment
- * section holds at least the minimum (getOurRatioMinComments). The section's
- * size — and the share's denominator — is the count TikTok reports, or the
- * comments read when that is larger (it reported none, or a stale number).
+ * Links whose scanned comments are at least `pct`% ours AND that carry at least
+ * the minimum of our comments (getOurRatioMinComments). The share's denominator
+ * is the count TikTok reports, or the comments read when that is larger (it
+ * reported none, or a stale number).
  */
 export async function getOurRatioRetiredUrls(pct: number): Promise<string[]> {
   if (!(pct > 0)) return []
@@ -3625,7 +3625,7 @@ export async function getOurRatioRetiredUrls(pct: number): Promise<string[]> {
       `SELECT url FROM link_comment_scan
         WHERE our_count > 0
           AND our_count * 100.0 >= $1 * GREATEST(COALESCE(total_count, 0), read_count, our_count, 1)
-          AND GREATEST(COALESCE(total_count, 0), read_count, our_count) >= $2`,
+          AND our_count >= $2`,
       [pct, min]
     )
     return rows.map((r) => r.url)
