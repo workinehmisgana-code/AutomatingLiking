@@ -3587,22 +3587,46 @@ export async function getOurRatioRetirePct(): Promise<number> {
 export async function setOurRatioRetirePct(v: unknown): Promise<number> {
   const pct = clampOurRatioPct(v)
   await setAppState('our_ratio_retire_pct', String(pct))
+  invalidate('ourRatioRetired:')
   return pct
 }
 
 /**
- * Links whose scanned comments are at least `pct`% ours. The denominator is the
- * count TikTok reports, or the comments read when it reported none.
+ * The second half of the ratio rule, joined by AND: the video's comment section
+ * must hold at least this many comments (all of them, ours included) before the
+ * share can retire it. 0 = no minimum. Without one, a video with 3 comments, 2
+ * of them ours, retires at 67% — a tiny section is crowded by a single comment.
  */
-export function getOurRatioRetiredUrls(pct: number): Promise<string[]> {
-  if (!(pct > 0)) return Promise.resolve([])
-  return cached(`ourRatioRetired:${pct}`, TTL.scan, async () => {
+export async function getOurRatioMinComments(): Promise<number> {
+  const n = Math.round(Number(await getAppState('our_ratio_retire_min_comments').catch(() => null)))
+  return Number.isFinite(n) && n > 0 ? n : 0
+}
+
+export async function setOurRatioMinComments(v: unknown): Promise<number> {
+  const raw = Math.round(Number(v))
+  const n = Number.isFinite(raw) ? Math.min(1_000_000, Math.max(0, raw)) : 0
+  await setAppState('our_ratio_retire_min_comments', String(n))
+  invalidate('ourRatioRetired:')
+  return n
+}
+
+/**
+ * Links whose scanned comments are at least `pct`% ours AND whose comment
+ * section holds at least the minimum (getOurRatioMinComments). The section's
+ * size — and the share's denominator — is the count TikTok reports, or the
+ * comments read when that is larger (it reported none, or a stale number).
+ */
+export async function getOurRatioRetiredUrls(pct: number): Promise<string[]> {
+  if (!(pct > 0)) return []
+  const min = await getOurRatioMinComments().catch(() => 0)
+  return cached(`ourRatioRetired:${pct}:${min}`, TTL.scan, async () => {
     await ensureClickedTable()
     const { rows } = await pool.query<{ url: string }>(
       `SELECT url FROM link_comment_scan
         WHERE our_count > 0
-          AND our_count * 100.0 >= $1 * GREATEST(COALESCE(total_count, 0), read_count, our_count, 1)`,
-      [pct]
+          AND our_count * 100.0 >= $1 * GREATEST(COALESCE(total_count, 0), read_count, our_count, 1)
+          AND GREATEST(COALESCE(total_count, 0), read_count, our_count) >= $2`,
+      [pct, min]
     )
     return rows.map((r) => r.url)
   })

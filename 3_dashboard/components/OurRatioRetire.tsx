@@ -9,6 +9,8 @@ import { useEffect, useState } from 'react'
 export default function OurRatioRetire() {
   const [pct, setPct] = useState<number | null>(null)
   const [draft, setDraft] = useState('')
+  const [minComments, setMinComments] = useState(0)
+  const [minDraft, setMinDraft] = useState('0')
   const [retired, setRetired] = useState(0)
   const [busy, setBusy] = useState(false)
   const [note, setNote] = useState('')
@@ -20,19 +22,21 @@ export default function OurRatioRetire() {
         if (!d) return
         setPct(d.pct)
         setDraft(String(d.pct))
+        setMinComments(Number(d.minComments) || 0)
+        setMinDraft(String(Number(d.minComments) || 0))
         setRetired(Number(d.retired) || 0)
       })
       .catch(() => {})
   }, [])
 
-  async function save(v: number) {
+  async function save(v: number, min: number = Number(minDraft) || 0) {
     setBusy(true)
     setNote('')
     try {
       const res = await fetch('/api/admin/ratio-retire', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ pct: v }),
+        body: JSON.stringify({ pct: v, minComments: min }),
       })
       const d = await res.json().catch(() => ({}))
       if (!res.ok) {
@@ -41,6 +45,8 @@ export default function OurRatioRetire() {
       }
       setPct(d.pct)
       setDraft(String(d.pct))
+      setMinComments(Number(d.minComments) || 0)
+      setMinDraft(String(Number(d.minComments) || 0))
       setRetired(Number(d.retired) || 0)
       setNote('Saved — the feeds use it within a minute.')
     } finally {
@@ -49,7 +55,7 @@ export default function OurRatioRetire() {
   }
 
   if (pct === null) return <div className="text-xs text-zinc-600">Loading ratio retirement…</div>
-  const changed = Number(draft) !== pct
+  const changed = Number(draft) !== pct || (Number(minDraft) || 0) !== minComments
 
   return (
     <div className="mt-3 rounded-lg border border-zinc-800 p-3">
@@ -62,7 +68,10 @@ export default function OurRatioRetire() {
               : 'text-zinc-400 bg-zinc-800 border-zinc-700'
           }`}
         >
-          {pct > 0 ? `on · ${retired.toLocaleString()} link(s) retired now` : 'off'}
+          {pct > 0
+            ? `on · ${retired.toLocaleString()} link(s) retired now` +
+              (minComments > 0 ? ` · min ${minComments.toLocaleString()} comments` : '')
+            : 'off'}
         </span>
       </div>
       <label className="mt-2 flex flex-wrap items-baseline gap-x-2 gap-y-1 text-xs text-zinc-300">
@@ -79,6 +88,19 @@ export default function OurRatioRetire() {
           className="w-16 bg-zinc-950 border border-zinc-700 rounded px-1.5 py-0.5 text-center text-zinc-100 tabular-nums disabled:opacity-50"
         />
         <span>% or more of its comments</span>
+        <span className="font-semibold text-amber-300">AND</span>
+        <span>it has at least</span>
+        <input
+          type="number"
+          inputMode="numeric"
+          min={0}
+          step={1}
+          value={minDraft}
+          onChange={(e) => setMinDraft(e.target.value)}
+          disabled={busy}
+          className="w-20 bg-zinc-950 border border-zinc-700 rounded px-1.5 py-0.5 text-center text-zinc-100 tabular-nums disabled:opacity-50"
+        />
+        <span>comments in total</span>
         <button
           type="button"
           onClick={() => void save(Number(draft))}
@@ -102,7 +124,10 @@ export default function OurRatioRetire() {
       <p className="text-[11px] text-zinc-600 mt-1.5">
         Counted from the comment scan: our comments found on the video over the comment count
         TikTok reports. A link that has not been scanned yet is not affected. Works alongside the
-        click quota — a link retires on whichever comes first. 0 turns it off.
+        click quota — a link retires on whichever comes first. 0 % turns it off. The comment
+        minimum counts every comment on the video, ours included (0 = no minimum): a link with
+        fewer stays in circulation whatever its share, so a small section is not retired by one or
+        two of ours.
       </p>
     </div>
   )
