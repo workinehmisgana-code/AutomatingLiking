@@ -276,8 +276,8 @@
           </label>
           <label class="f"><span>YouTube tab</span>
             <select id="s_content"
-              title="YouTube shows Shorts and long videos mixed together, and the scraper only clicks a filter tab when it is told which one. Both means two runs: the Shorts tab first, then the Videos tab.">
-              <option value="all">Both — Shorts first, then Videos</option>
+              title="All three means one run in one Chrome profile: for each phrase the All tab (Shorts and videos mixed), then the Shorts tab, then the Videos tab. A link found on an earlier tab is not saved again.">
+              <option value="all">All three — All tab, then Shorts, then Videos</option>
               <option value="shorts">Shorts only</option>
               <option value="videos">Videos only</option>
             </select>
@@ -322,6 +322,9 @@
           <label class="c" title="The account liker's saved logins (6_comment_liker): TikTok searches use its TikTok accounts, Instagram searches its profile-ig ones, YouTube and Reddit any. Shared safely: a search never opens an account the liker is using, and the liker waits for a search to finish.">
             <input type="checkbox" id="s_use_liker_profiles">
             Also use the account liker's signed-in profiles</label>
+          <label class="c" title="YouTube search results are public. On: a YouTube search runs on any free profile, signed in or not (signed-in ones first), so several run at once. Signed out, YouTube may show a consent page or a robot check more often.">
+            <input type="checkbox" id="s_youtube_no_login">
+            YouTube: search without a login (any free profile)</label>
         </div>
         <div id="profileList" class="sub" style="margin-top:10px"></div>
         <div style="margin-top:10px; display:flex; gap:8px; align-items:center; flex-wrap:wrap">
@@ -866,7 +869,8 @@ const FIELDS = {
             queries:'s_queries', output:'s_output',
             upload_after:'s_upload_after', upload_each_keyword:'s_upload_each_keyword',
             upload_mode:'s_upload_mode',
-            browser_profiles:'s_browser_profiles', use_liker_profiles:'s_use_liker_profiles' },
+            browser_profiles:'s_browser_profiles', use_liker_profiles:'s_use_liker_profiles',
+            youtube_no_login:'s_youtube_no_login' },
   assist: { profiles:'a_profiles', genre:'a_genre', count:'a_count', check_minutes:'a_check_minutes',
             emoji:'a_emoji', split:'a_split', in_sentence:'a_in_sentence', quote:'a_quote' },
   harvest:{ limit:'h_limit', accounts:'h_accounts', genre:'h_genre',

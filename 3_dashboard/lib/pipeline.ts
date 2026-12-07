@@ -74,7 +74,7 @@ const EXTRACT_CURSOR_KEY = 'pipeline_extract_cursor'
 // exactly one check. The lag leaves a worker time to post: a link opened a
 // minute before the check would otherwise be read before its comment is up,
 // and stored as carrying none of ours.
-export const SERVED_CHECK_MINUTES = 30
+export const SERVED_CHECK_MINUTES = 10
 export const SERVED_LAG_MINUTES = 10
 const SERVED_FROM_KEY = 'pipeline_served_from'
 const SERVED_TO_KEY = 'pipeline_served_to'

@@ -544,18 +544,27 @@ def scrape_youtube_search(queries: list[str], min_videos: int, max_videos: int,
                           output_file: str, content: str = "all"):
     """Search YouTube for each query and save video/Shorts URLs + view counts to CSV.
 
-    content: 'all' | 'videos' | 'shorts'
+    content: 'all' | 'videos' | 'shorts' | 'sequence'
     The like_count CSV column holds the YouTube view count.
+
+    'sequence' reads each phrase three times IN THIS ONE BROWSER: the All tab
+    (Shorts and videos mixed, as YouTube ranks them), then the Shorts tab, then
+    the Videos tab. A link saved on an earlier tab is not saved again, so each
+    later tab adds only what the earlier ones did not show. Each tab collects up
+    to the per-phrase min/max on its own, and a link's search_rank is its place
+    on the tab it was found on.
     """
     all_urls: list[dict] = []
     seen: set[str] = set()  # global dedup: a video saved under one keyword is skipped later
 
-    if content == "videos":
-        link_selector = YT_VIDEO_SELECTOR
-    elif content == "shorts":
-        link_selector = YT_SHORTS_SELECTOR
-    else:
-        link_selector = f"{YT_VIDEO_SELECTOR}, {YT_SHORTS_SELECTOR}"
+    tabs = ["all", "shorts", "videos"] if content == "sequence" else [content]
+
+    def selector_for(tab: str) -> str:
+        if tab == "videos":
+            return YT_VIDEO_SELECTOR
+        if tab == "shorts":
+            return YT_SHORTS_SELECTOR
+        return f"{YT_VIDEO_SELECTOR}, {YT_SHORTS_SELECTOR}"
 
     output_path = Path(output_file)
     output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -606,184 +615,186 @@ def scrape_youtube_search(queries: list[str], min_videos: int, max_videos: int,
             if q_idx > 1:
                 min_videos = max(1, int(min_videos * 0.9))
                 max_videos = max(1, int(max_videos * 0.9))
-            print(f"\n{'=' * 60}")
-            print(f"  Query {q_idx}/{len(queries)}: '{query}'  [YouTube – {content}]")
-            print(f"  Target: min={min_videos}  max={max_videos}")
-            print(f"{'=' * 60}")
+            for tab in tabs:
+                tab_selector = selector_for(tab)
+                print(f"\n{'=' * 60}")
+                print(f"  Query {q_idx}/{len(queries)}: '{query}'  [YouTube – {tab} tab]")
+                print(f"  Target: min={min_videos}  max={max_videos}")
+                print(f"{'=' * 60}")
 
-            query_urls: list[dict] = []
-            positioned: set[str] = set()  # feed slots already counted this keyword
-            rank_counter = 0              # position in this keyword's result feed
-            search_url = f"https://www.youtube.com/results?search_query={query.replace(' ', '+')}"
-            print(f"[*] Navigating to: {search_url}")
-            if not goto_search(page, search_url):
-                continue
-            time.sleep(POPUP_WAIT)
+                query_urls: list[dict] = []
+                positioned: set[str] = set()  # feed slots already counted this keyword
+                rank_counter = 0              # position in this keyword's result feed
+                search_url = f"https://www.youtube.com/results?search_query={query.replace(' ', '+')}"
+                print(f"[*] Navigating to: {search_url}")
+                if not goto_search(page, search_url):
+                    continue
+                time.sleep(POPUP_WAIT)
 
-            # Dismiss cookie/consent dialog if shown
-            for consent_sel in (
-                'button[aria-label*="Accept"]',
-                'button:has-text("Accept all")',
-                'button:has-text("Reject all")',
-            ):
-                try:
-                    btn = page.locator(consent_sel).first
-                    if btn.is_visible(timeout=1500):
-                        btn.click()
-                        time.sleep(1)
-                        break
-                except Exception:
-                    pass
-
-            # Click the matching filter chip so we only see that content type
-            # (Shorts → "Shorts" chip, Videos → "Videos" chip). Scoped to
-            # #chip-bar to avoid matching the sidebar nav links.
-            chip_label = {"shorts": "Shorts", "videos": "Videos"}.get(content)
-            if chip_label:
-                try:
-                    chip_btn = page.locator(
-                        "#chip-bar chip-shape button[role='tab']"
-                    ).filter(has_text=re.compile(rf"^{chip_label}$", re.IGNORECASE)).first
-                    chip_btn.wait_for(state="visible", timeout=8000)
-                    chip_btn.click()
-                    print(f"[*] Clicked {chip_label} tab.")
-                    time.sleep(2)
-                except Exception:
-                    print(f"[!] {chip_label} tab not found – collecting from mixed results.")
-
-            print("[*] Waiting for first video cards to appear...")
-            cards_found = False
-            elapsed_ms = 0
-            while elapsed_ms < CARDS_LOAD_TIMEOUT_MS:
-                try:
-                    page.wait_for_selector(link_selector, timeout=3000)
-                    cards_found = True
-                    break
-                except PlaywrightTimeoutError:
-                    # Only scroll to trigger lazy-loading; tab was already clicked above
-                    page.evaluate(f"window.scrollBy({{ top: {SCROLL_STEP_PX}, behavior: 'smooth' }})")
-                    time.sleep(1.5)
-                    elapsed_ms += 4500
-            if not cards_found:
-                print(f"[!] No cards after {CARDS_LOAD_TIMEOUT_MS // 1000}s – skipping query.")
-                continue
-            time.sleep(1)
-
-            def settle():
-                time.sleep(random.uniform(CARD_SETTLE_WAIT_MIN, CARD_SETTLE_WAIT_MAX))
-
-            def harvest_urls() -> int:
-                nonlocal rank_counter
-                new = 0
-                for anchor in page.locator(link_selector).all():
-                    if len(query_urls) >= max_videos:
-                        break
+                # Dismiss cookie/consent dialog if shown
+                for consent_sel in (
+                    'button[aria-label*="Accept"]',
+                    'button:has-text("Accept all")',
+                    'button:has-text("Reject all")',
+                ):
                     try:
-                        href = anchor.get_attribute("href") or ""
-                        if href.startswith("/"):
-                            href = "https://www.youtube.com" + href
-                        # Normalise: keep only ?v= for watch URLs
-                        if "/watch" in href:
-                            m_v = re.search(r'[?&]v=([\w-]+)', href)
-                            if not m_v:
-                                continue
-                            href = f"https://www.youtube.com/watch?v={m_v.group(1)}"
-                            is_short = False
-                        elif "/shorts/" in href:
-                            href = href.split("?")[0]
-                            is_short = True
-                        else:
-                            continue
-
-                        # Assign a feed position the first time this video is seen
-                        # in the current keyword, whether or not it gets saved.
-                        if href in positioned:
-                            continue
-                        positioned.add(href)
-                        rank_counter += 1
-                        rank = rank_counter
-
-                        # Skip (leaving a rank gap) if already saved under a prior keyword
-                        if href in seen:
-                            continue
-                        seen.add(href)
-
-                        view_text, date_text, title = (
-                            get_yt_shorts_details(anchor) if is_short
-                            else get_yt_video_details(anchor)
-                        )
-                        view_count = parse_yt_count_text(view_text)
-                        entry = {
-                            "search_query": query,
-                            "search_rank": rank,
-                            "url": href,
-                            "like_count": view_count,
-                            "posted_date": date_text,
-                            "title": title,
-                            "scraped_at": datetime.now(timezone.utc).isoformat(),
-                        }
-                        query_urls.append(entry)
-                        all_urls.append(entry)
-                        count_display = f"{view_count:,}" if view_count else "?"
-                        total = len(all_urls)
-                        kind = "short" if is_short else "video"
-                        print(f"  [{total:>4}] (rank {rank}) [{kind}] {href}  "
-                              f"(views: {count_display}, posted: {date_text or '?'}"
-                              f", title: {(title[:60] + '…') if len(title) > 60 else (title or '?')})")
-                        new += 1
+                        btn = page.locator(consent_sel).first
+                        if btn.is_visible(timeout=1500):
+                            btn.click()
+                            time.sleep(1)
+                            break
                     except Exception:
-                        continue
-                return new
+                        pass
 
-            def at_page_bottom() -> bool:
-                return page.evaluate(
-                    "(window.innerHeight + Math.round(window.scrollY)) "
-                    ">= document.body.scrollHeight - 200"
-                )
+                # Click the matching filter chip so we only see that content type
+                # (Shorts → "Shorts" chip, Videos → "Videos" chip). Scoped to
+                # #chip-bar to avoid matching the sidebar nav links.
+                chip_label = {"shorts": "Shorts", "videos": "Videos"}.get(tab)
+                if chip_label:
+                    try:
+                        chip_btn = page.locator(
+                            "#chip-bar chip-shape button[role='tab']"
+                        ).filter(has_text=re.compile(rf"^{chip_label}$", re.IGNORECASE)).first
+                        chip_btn.wait_for(state="visible", timeout=8000)
+                        chip_btn.click()
+                        print(f"[*] Clicked {chip_label} tab.")
+                        time.sleep(2)
+                    except Exception:
+                        print(f"[!] {chip_label} tab not found – collecting from mixed results.")
 
-            print(f"[*] Collecting up to {max_videos} URLs for this query...")
-
-            settle()
-            if harvest_urls():
-                save_progress()
-
-            scroll_attempts = 0
-            stale_scrolls   = 0
-
-            while len(query_urls) < max_videos and scroll_attempts < MAX_SCROLL_ATTEMPTS:
-                page.mouse.move(VIEWPORT_WIDTH // 2, VIEWPORT_HEIGHT // 2)
-                page.mouse.wheel(0, SCROLL_STEP_PX)
-                scroll_attempts += 1
-
-                if at_page_bottom():
-                    wait = random.uniform(SCROLL_DELAY_MIN * 2, SCROLL_DELAY_MAX * 2)
-                    print(f"  [down] Reached page bottom – waiting {wait:.1f}s...")
-                    time.sleep(wait)
-                    newly_found = harvest_urls()
-                else:
-                    time.sleep(random.uniform(SCROLL_DELAY_MIN, SCROLL_DELAY_MAX))
-                    settle()
-                    newly_found = harvest_urls()
-
-                if newly_found == 0:
-                    stale_scrolls += 1
-                    print(f"  [~] No new URLs (stale {stale_scrolls}/{MAX_STALE_SCROLLS})")
-                    if stale_scrolls >= MAX_STALE_SCROLLS:
-                        print("  [!] YouTube has no more results for this query.")
+                print("[*] Waiting for first video cards to appear...")
+                cards_found = False
+                elapsed_ms = 0
+                while elapsed_ms < CARDS_LOAD_TIMEOUT_MS:
+                    try:
+                        page.wait_for_selector(tab_selector, timeout=3000)
+                        cards_found = True
                         break
-                else:
-                    stale_scrolls = 0
+                    except PlaywrightTimeoutError:
+                        # Only scroll to trigger lazy-loading; tab was already clicked above
+                        page.evaluate(f"window.scrollBy({{ top: {SCROLL_STEP_PX}, behavior: 'smooth' }})")
+                        time.sleep(1.5)
+                        elapsed_ms += 4500
+                if not cards_found:
+                    print(f"[!] No cards after {CARDS_LOAD_TIMEOUT_MS // 1000}s – skipping query.")
+                    continue
+                time.sleep(1)
+
+                def settle():
+                    time.sleep(random.uniform(CARD_SETTLE_WAIT_MIN, CARD_SETTLE_WAIT_MAX))
+
+                def harvest_urls() -> int:
+                    nonlocal rank_counter
+                    new = 0
+                    for anchor in page.locator(tab_selector).all():
+                        if len(query_urls) >= max_videos:
+                            break
+                        try:
+                            href = anchor.get_attribute("href") or ""
+                            if href.startswith("/"):
+                                href = "https://www.youtube.com" + href
+                            # Normalise: keep only ?v= for watch URLs
+                            if "/watch" in href:
+                                m_v = re.search(r'[?&]v=([\w-]+)', href)
+                                if not m_v:
+                                    continue
+                                href = f"https://www.youtube.com/watch?v={m_v.group(1)}"
+                                is_short = False
+                            elif "/shorts/" in href:
+                                href = href.split("?")[0]
+                                is_short = True
+                            else:
+                                continue
+
+                            # Assign a feed position the first time this video is seen
+                            # in the current keyword, whether or not it gets saved.
+                            if href in positioned:
+                                continue
+                            positioned.add(href)
+                            rank_counter += 1
+                            rank = rank_counter
+
+                            # Skip (leaving a rank gap) if already saved under a prior keyword
+                            if href in seen:
+                                continue
+                            seen.add(href)
+
+                            view_text, date_text, title = (
+                                get_yt_shorts_details(anchor) if is_short
+                                else get_yt_video_details(anchor)
+                            )
+                            view_count = parse_yt_count_text(view_text)
+                            entry = {
+                                "search_query": query,
+                                "search_rank": rank,
+                                "url": href,
+                                "like_count": view_count,
+                                "posted_date": date_text,
+                                "title": title,
+                                "scraped_at": datetime.now(timezone.utc).isoformat(),
+                            }
+                            query_urls.append(entry)
+                            all_urls.append(entry)
+                            count_display = f"{view_count:,}" if view_count else "?"
+                            total = len(all_urls)
+                            kind = "short" if is_short else "video"
+                            print(f"  [{total:>4}] (rank {rank}) [{kind}] {href}  "
+                                  f"(views: {count_display}, posted: {date_text or '?'}"
+                                  f", title: {(title[:60] + '…') if len(title) > 60 else (title or '?')})")
+                            new += 1
+                        except Exception:
+                            continue
+                    return new
+
+                def at_page_bottom() -> bool:
+                    return page.evaluate(
+                        "(window.innerHeight + Math.round(window.scrollY)) "
+                        ">= document.body.scrollHeight - 200"
+                    )
+
+                print(f"[*] Collecting up to {max_videos} URLs for this query...")
+
+                settle()
+                if harvest_urls():
                     save_progress()
 
-            save_progress()
+                scroll_attempts = 0
+                stale_scrolls   = 0
 
-            if len(query_urls) < min_videos:
-                print(
-                    f"\n[!] Warning: collected {len(query_urls)} URLs for '{query}' "
-                    f"but minimum target was {min_videos}."
-                )
-            else:
-                print(f"[*] Query '{query}': {len(query_urls)} URLs collected.")
+                while len(query_urls) < max_videos and scroll_attempts < MAX_SCROLL_ATTEMPTS:
+                    page.mouse.move(VIEWPORT_WIDTH // 2, VIEWPORT_HEIGHT // 2)
+                    page.mouse.wheel(0, SCROLL_STEP_PX)
+                    scroll_attempts += 1
+
+                    if at_page_bottom():
+                        wait = random.uniform(SCROLL_DELAY_MIN * 2, SCROLL_DELAY_MAX * 2)
+                        print(f"  [down] Reached page bottom – waiting {wait:.1f}s...")
+                        time.sleep(wait)
+                        newly_found = harvest_urls()
+                    else:
+                        time.sleep(random.uniform(SCROLL_DELAY_MIN, SCROLL_DELAY_MAX))
+                        settle()
+                        newly_found = harvest_urls()
+
+                    if newly_found == 0:
+                        stale_scrolls += 1
+                        print(f"  [~] No new URLs (stale {stale_scrolls}/{MAX_STALE_SCROLLS})")
+                        if stale_scrolls >= MAX_STALE_SCROLLS:
+                            print("  [!] YouTube has no more results for this query.")
+                            break
+                    else:
+                        stale_scrolls = 0
+                        save_progress()
+
+                save_progress()
+
+                if len(query_urls) < min_videos:
+                    print(
+                        f"\n[!] Warning: collected {len(query_urls)} URLs for '{query}' "
+                        f"but minimum target was {min_videos}."
+                    )
+                else:
+                    print(f"[*] Query '{query}': {len(query_urls)} URLs collected.")
 
         context.close()
 
@@ -1916,8 +1927,9 @@ def main():
     )
     parser.add_argument(
         "--content", "-c",
-        choices=["all", "videos", "shorts"], default=DEFAULT_YT_CONTENT,
-        help="YouTube content type: all (default), videos, or shorts",
+        choices=["all", "videos", "shorts", "sequence"], default=DEFAULT_YT_CONTENT,
+        help="YouTube content type: all (default), videos, shorts, or sequence "
+             "(All tab, then Shorts tab, then Videos tab, in one browser)",
     )
     parser.add_argument(
         "--exact-mention", nargs="+", default=[],

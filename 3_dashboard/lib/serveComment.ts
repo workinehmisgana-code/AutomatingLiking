@@ -4,6 +4,8 @@ import {
   applyReviveRule,
   getLinkCategory,
   pickFairProductForUrl,
+  getPriorityServe,
+  pickPriorityProductForUrl,
   getProductCommentSettings,
   getTopCommentsForProduct,
   getLinkCommentTexts,
@@ -279,6 +281,21 @@ export async function productOrderForUrl(
     allowed.filter((p) => inGenre.has(p))
   ).catch(() => allowed.filter((p) => inGenre.has(p)))
   if (products.length === 0) return { category, order: [] }
+
+  // PRIORITY SERVING (lib/db PriorityServe): a link LOCKED to the product whose
+  // comment was found on it is served that product and nothing else — not even
+  // when it has nothing written for this audience. A link still being tried
+  // falls back down the admin's list, as the usual order does.
+  const priority = await getPriorityServe().catch(() => null)
+  if (priority?.enabled) {
+    const pick = await pickPriorityProductForUrl(url, products, priority).catch(() => null)
+    if (pick?.locked) return { category, order: [pick.product] }
+    if (pick) {
+      const ranked = [...priority.order.filter((p) => products.includes(p)),
+        ...products.filter((p) => !priority.order.includes(p)).sort()]
+      return { category, order: [pick.product, ...ranked.filter((p) => p !== pick.product)] }
+    }
+  }
 
   const first = await pickFairProductForUrl(url, products).catch(() => null)
   if (!first) return { category, order: [] }

@@ -291,6 +291,11 @@ def mark_signed_out(sl: "Slot", site: str) -> None:
     _SIGNED_OUT[(_dkey(sl.path), site)] = time.time()
 
 
+def youtube_no_login() -> bool:
+    """Search -> "YouTube without a login" (see DEFAULTS)."""
+    return bool(load_settings()["search"].get("youtube_no_login", False))
+
+
 def logged_in_candidates(site: str) -> list["Slot"]:
     """The profiles for `site` that look logged in: not found signed out by a
     recent run, and with a session cookie on disk (or a file that could not be
@@ -426,6 +431,11 @@ DEFAULTS = {
         # And the account liker's saved logins too (6_comment_liker), when this
         # window's own are busy — shared safely with the liker, see the pool.
         "use_liker_profiles": True,
+        # YOUTUBE WITHOUT A LOGIN. Its search results are public, so with this on
+        # a YouTube search runs on ANY free profile (signed-in ones first) and
+        # never stops to ask for a login — several run at once instead of all
+        # waiting for the one profile signed in to Google.
+        "youtube_no_login": False,
     },
     # COMMENT BY HAND (comment_assist.py): you post every comment yourself; the
     # window opens the account on the genre's links and hands you each comment.
@@ -859,7 +869,7 @@ class Job:
     def run(self) -> None:
         if self.tool == "search" and not self.pin_profile:
             site = self._cmd_arg("--platform")
-            if site in LOGIN_SITES:
+            if site in LOGIN_SITES and not (site == "youtube" and youtube_no_login()):
                 self._run_logged_in(site)
                 return
         got: Slot | None = None
@@ -869,7 +879,13 @@ class Job:
             else:
                 plat = "instagram" if self.tool == "harvest" else self._cmd_arg("--platform")
                 slots = profile_candidates(plat)
-                if plat in LOGIN_SITES:
+                if plat == "youtube" and self.tool == "search" and youtube_no_login():
+                    # No login needed: every profile will do, the signed-in
+                    # ones first (fewer "are you a robot" pages there).
+                    first = logged_in_candidates(plat)
+                    keys = {_dkey(sl.path) for sl in first}
+                    slots = first + [sl for sl in slots if _dkey(sl.path) not in keys]
+                elif plat in LOGIN_SITES:
                     # Logged-in profiles first (by their cookie file); the rest
                     # only if none is, where the run asks for a login itself.
                     slots = logged_in_candidates(plat) or slots
@@ -1532,17 +1548,11 @@ def chosen_platforms(s: dict) -> list[str]:
 def search_runs(s: dict) -> list[tuple[str, str]]:
     """Every (platform, content) this search should run, in order.
 
-    YOUTUBE'S "ALL" IS TWO RUNS, NOT ONE. The results page shows Shorts and
-    videos mixed, and the scraper only clicks a filter tab when it is told which
-    one — `{"shorts": "Shorts", "videos": "Videos"}.get(content)` is None for
-    "all", so nothing is clicked and the mixed page is scraped as it comes,
-    which is mostly long videos. Clicking the Shorts tab and then the Videos tab
-    is how YouTube is actually read, so "all" expands into a Shorts run followed
-    by a Videos run.
-
-    Shorts go first because they are the ones that look like the other platforms'
-    results, and the first run is the one that finishes while somebody is still
-    watching.
+    YOUTUBE'S "ALL" IS ONE RUN OF THREE TABS: scraper.py --content sequence
+    reads each phrase on the All tab (Shorts and videos mixed, as YouTube ranks
+    them), then the Shorts tab, then the Videos tab — in ONE browser profile,
+    so it takes one profile instead of two and a link found on an earlier tab is
+    not saved twice.
     """
     runs: list[tuple[str, str]] = []
     for platform in chosen_platforms(s):
@@ -1551,8 +1561,7 @@ def search_runs(s: dict) -> list[tuple[str, str]]:
             continue
         want = str(s.get("content") or "all").strip().lower()
         if want in ("", "all"):
-            runs.append(("youtube", "shorts"))
-            runs.append(("youtube", "videos"))
+            runs.append(("youtube", "sequence"))
         else:
             runs.append(("youtube", want))
     return runs

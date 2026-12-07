@@ -5872,6 +5872,137 @@ export async function getProductCountsForUrl(url: string): Promise<Record<string
   return out
 }
 
+// ── PRIORITY SERVING: a second way to choose a link's product ───────────────
+//
+// The usual way (pickFairProductForUrl below) gives a link to whichever of our
+// products already leads it, or to a product chosen by the URL's hash. With
+// PRIORITY SERVING on, the admin ranks the products instead:
+//
+//   • A link starts on the FIRST product of the list (of those that may be
+//     served on it: its genre, its platform, the revive rule).
+//   • Once that product has been served `tries` times on the link and the
+//     comment scan has found none of ours on it, the link moves on to the NEXT
+//     product of the list, and so on down. Past the end of the list it starts
+//     again from the top for another round of `tries` each.
+//   • The moment the scan finds one of OUR comments on the link, the link is
+//     LOCKED to that product: it is served nothing else, for good. Found for
+//     several products, the one with the most found comments wins, a tie going
+//     to the one higher in the list.
+//
+// "Served" is a worker handed the link with that product's comment
+// (clicked_link.product); "found" is the comment scan (link_product_comment),
+// which reads served links every SERVED_CHECK_MINUTES.
+
+export interface PriorityServe {
+  enabled: boolean
+  /** Products, most wanted first. A product not listed comes after these, by name. */
+  order: string[]
+  /** Serves per product on one link before it moves on to the next product. */
+  tries: number
+}
+
+export const DEFAULT_PRIORITY_SERVE: PriorityServe = { enabled: false, order: [], tries: 3 }
+const PRIORITY_KEY = 'priority_serve'
+
+export function clampPriorityServe(v: unknown): PriorityServe {
+  const o = (v && typeof v === 'object' ? v : {}) as Partial<Record<keyof PriorityServe, unknown>>
+  const order: string[] = []
+  for (const p of Array.isArray(o.order) ? o.order : []) {
+    const id = String(p ?? '').trim().toLowerCase()
+    if (id && !order.includes(id)) order.push(id)
+  }
+  const t = Math.round(Number(o.tries))
+  return {
+    enabled: o.enabled === true,
+    order,
+    tries: Number.isFinite(t) ? Math.min(1000, Math.max(1, t)) : DEFAULT_PRIORITY_SERVE.tries,
+  }
+}
+
+export function getPriorityServe(): Promise<PriorityServe> {
+  return cached('priorityServe', TTL.blocked, async () => {
+    const raw = await getAppState(PRIORITY_KEY).catch(() => null)
+    if (!raw) return { ...DEFAULT_PRIORITY_SERVE }
+    try {
+      return clampPriorityServe(JSON.parse(raw))
+    } catch {
+      return { ...DEFAULT_PRIORITY_SERVE }
+    }
+  })
+}
+
+export async function setPriorityServe(v: unknown): Promise<PriorityServe> {
+  const s = clampPriorityServe(v)
+  await setAppState(PRIORITY_KEY, JSON.stringify(s))
+  invalidate('priorityServe')
+  return s
+}
+
+/** The candidates in the admin's order; any not listed after them, by name. */
+export function priorityOrder(candidates: readonly string[], order: readonly string[]): string[] {
+  const listed = order.filter((p) => candidates.includes(p))
+  const rest = candidates.filter((p) => !order.includes(p)).sort()
+  return [...listed, ...rest]
+}
+
+/**
+ * The priority rule's choice for one link, given the per-product counts of
+ * comments FOUND on it and of times SERVED on it. Pure, so the rule can be
+ * checked without a database. null only for no candidates.
+ */
+export function choosePriorityProduct(
+  candidates: readonly string[],
+  s: Pick<PriorityServe, 'order' | 'tries'>,
+  found: Record<string, number>,
+  served: Record<string, number>
+): { product: string; locked: boolean } | null {
+  const ranked = priorityOrder(candidates, s.order)
+  if (ranked.length === 0) return null
+  // LOCKED: one of ours was found on the video.
+  let best: string | null = null
+  let bestN = 0
+  for (const p of ranked) {
+    const n = found[p] ?? 0
+    if (n > bestN) {
+      best = p
+      bestN = n
+    }
+  }
+  if (best) return { product: best, locked: true }
+  // TRYING: the first product that has not had its turn in the current round.
+  const tries = Math.max(1, s.tries)
+  const round = Math.min(...ranked.map((p) => Math.floor((served[p] ?? 0) / tries)))
+  const product = ranked.find((p) => (served[p] ?? 0) < tries * (round + 1)) ?? ranked[0]
+  return { product, locked: false }
+}
+
+/** The priority rule for one link, read from the database. */
+export async function pickPriorityProductForUrl(
+  url: string,
+  candidates: readonly string[],
+  s?: PriorityServe
+): Promise<{ product: string; locked: boolean } | null> {
+  const setting = s ?? (await getPriorityServe())
+  await ensureClickedTable()
+  const [f, c] = await Promise.all([
+    pool.query<{ product: string; n: number }>(
+      `SELECT product, COUNT(*)::int AS n FROM link_product_comment
+        WHERE url = $1 AND product IS NOT NULL GROUP BY product`,
+      [url]
+    ),
+    pool.query<{ product: string; n: number }>(
+      `SELECT product, COUNT(*)::int AS n FROM clicked_link
+        WHERE url = $1 AND product IS NOT NULL GROUP BY product`,
+      [url]
+    ),
+  ])
+  const found: Record<string, number> = {}
+  for (const r of f.rows) found[r.product] = r.n
+  const served: Record<string, number> = {}
+  for (const r of c.rows) served[r.product] = r.n
+  return choosePriorityProduct(candidates, setting, found, served)
+}
+
 /** Stable 32-bit hash of a string — same URL, same number, every process. */
 function hashUrl(url: string): number {
   let h = 2166136261
@@ -5902,6 +6033,13 @@ export async function pickFairProductForUrl(
   // whatever leads it, and a reserved product stays off every other link.
   const products = await applyReviveRule(url, candidates).catch(() => [...candidates])
   if (products.length === 0) return null
+
+  // PRIORITY SERVING, when the admin has it on (see PriorityServe above).
+  const priority = await getPriorityServe().catch(() => null)
+  if (priority?.enabled) {
+    const pick = await pickPriorityProductForUrl(url, products, priority).catch(() => null)
+    if (pick) return pick.product
+  }
 
   // Ordered, so the hash maps a URL to the same product on every call. The
   // active list arrives in whatever order the query returned it.
@@ -10619,7 +10757,7 @@ export interface AdminData {
 /** When the automatic comment reads last ran — shown on the daily-clicks table,
  *  since its "with our comments" numbers are only as fresh as those reads. */
 export interface AutoUpdateTimes {
-  /** The 30-minute served-link check: when the last one finished, and the end
+  /** The 10-minute served-link check: when the last one finished, and the end
    *  of the window it read (links clicked before this are covered). */
   servedCheckAt: string | null
   servedUpTo: string | null

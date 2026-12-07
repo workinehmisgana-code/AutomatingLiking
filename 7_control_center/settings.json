@@ -1,17 +1,21 @@
 {
   "search": {
     "platforms": [
-      "instagram"
+      "youtube"
     ],
     "genre": "humanizer",
     "run_genres": [
-      "humanizer"
+      "humanizer",
+      "website",
+      "slides",
+      "link-in-bio",
+      "study-helper"
     ],
     "queries_by_genre": {
       "humanizer": "humanizer\nAI text humanizer\nbypass AI detector\nai paraphraser\nnaturalwrite humanizer\ngrubbyai humanizer\nwalterwritesai humanizer\nwritehuman humanizer\nLegitWriter humanizer\npaperbleach humanizer\nmaskai humanizer\nundetectableai humanizer\nverva humanizer\naihumanizer\nturnitin detector\ngptzero detector\noriginalityai detector\npangram detector",
-      "website": "ai website builder\nai app builder\nbuild a website with ai\nno code website\nbase44 website builder\nemergent website builder\nlovable website builder\nwix website builder\nwebador website builder\nshopify website builder\nSquarespace website builder\nHostinger AI website builder\nCatDoes website builder\nManus AI website builder\nFramer AI website builder\nReplit Agent website builder\nv0 AI website builder",
+      "website": "ai website builder\nai app builder\nbest website ai develop\nbuild a website with ai\nno code website\nbase44 website builder\nemergent website builder\nlovable website builder\nwix website builder\nwebador website builder\nshopify website builder\nSquarespace website builder\nHostinger AI website builder\nCatDoes website builder\nManus AI website builder\nFramer AI website builder\nReplit Agent website builder\nv0 AI website builder",
       "slides": "AI PowerPoint generator\nAI presentation maker\nAI PPT generator\nmake PowerPoint with AI\nAI presentation generator\ncreate slides with AI\nAI slides maker\nPowerPoint presentation AI tool\nturn text into PowerPoint AI\ngenerate presentation from prompt\nGamma AI presentation\nBeautiful AI presentation maker\nSlidesAI presentation generator\nPlus AI PowerPoint\nKimi presentation\nCanva AI presentation maker\nAI presentation from PDF\nAI PowerPoint maker free\ncreate professional slides in seconds\nAI presentation tool for students",
-      "link-in-bio": "Linktree alternative\nLinktree alternative app\nLinktree alternative website\nBeacons app review\nBeacons AI review\nLnk.Bio review\nTaplink app review\nCampsite.bio review\nSolo.to review\nLiinks.co review\nput all your links in one place\none link for all your social media\none link for everything\ncreate your own link in bio page\nlink in bio website builder\nlink in bio tool\nlink in bio app\npersonal link landing page\nsocial media link page builder\nshare all your links with one link",
+      "link-in-bio": "Linktree alternative\nLinktree alternative app\nLinktree alternative website\nhow to Beacons app\nhow to Beacons AI\nhow to Lnk.Bio\nhow to Taplink app\nhow to Campsite.bio\nhow to Solo.to\nhow to Liinks.co\nput all your links in one place\none link for all your social media\none link for everything\ncreate your own link in bio page\nlink in bio website builder\nlink in bio tool\nlink in bio app\npersonal link landing page\nsocial media link page builder\nshare all your links with one link",
       "study-helper": "study tips\nhow to study for exams\nstudy with me\nexam revision tips\nhow to pass exams\nstudy hacks for students\nfinals week study\nhow to study effectively\nstudent study routine\nlast minute exam study",
       "ai-hub": "chatgpt vs claude subscription\nis chatgpt plus worth it\nhow to use multiple ai models\nclaude pro vs chatgpt plus\ncheaper way to use chatgpt\nall in one ai chat app\nhow to compare ai models\ndeepseek vs chatgpt\ngemini advanced review\nai subscription fatigue\nrun multiple llms at once\nbest ai model aggregator\nchatgpt plus alternative\nclaude subscription alternative\nall ai models in one place\npoe alternative\nchatgpt claude gemini in one app"
     },
@@ -24,7 +28,8 @@
     "save_bandwidth": true,
     "upload_mode": "replace",
     "browser_profiles": "browser_profile",
-    "use_liker_profiles": true
+    "use_liker_profiles": true,
+    "youtube_no_login": true
   },
   "assist": {
     "profiles": "",
@@ -47,25 +52,25 @@
   "liker": {
     "source": "dashboard",
     "links": "",
-    "cluster_by": "combined",
-    "clusters": "1,2,3,4,5,6,7",
+    "cluster_by": "rank",
+    "clusters": "all",
     "platform": "tiktok",
-    "genre": "website",
+    "genre": "humanizer",
     "category": "",
-    "max_links": 7000,
+    "max_links": 70000,
     "target": "products",
-    "users": "cocodly, co codly,purifytext, purify text,\u03c1\u03c5r\u0456f\u0443t\u0435xt,\u03c1\u03c5r\u0456f\u0443 t\u0435xt, \u03c1\u03c5r\u0456f\u0443t\u0435xt, acoustictext, acoustic text, prohumanly,  pro humanly, cohumanly, humlexic",
+    "users": "purifytext, purify text,\u03c1\u03c5r\u0456f\u0443t\u0435xt,\u03c1\u03c5r\u0456f\u0443 t\u0435xt, \u03c1\u03c5r\u0456f\u0443t\u0435xt, acoustictext, acoustic text, prohumanly,  pro humanly, cohumanly, humlexic,kinprose,cocodly, co codly",
     "profiles": "c,g,h,e,b,f,d,j,i,o,n,q,l,r,s,t,u,a",
-    "at_once": 7,
+    "at_once": 6,
     "links_per_account": 300,
     "links_per_account_max": 400,
-    "relay_own_copy": false,
+    "relay_own_copy": true,
     "warmup_likes": 5,
     "drop_limit": 10,
     "rest_minutes": 60,
     "keywords": "",
     "mode": "dom",
-    "pages": 4,
+    "pages": 10,
     "scrolls": 6,
     "delay": "0,1",
     "limit": 0,
@@ -79,11 +84,11 @@
     "service": "zefoy",
     "source": "dashboard",
     "csv": "",
-    "cluster_by": "combined",
+    "cluster_by": "rank",
     "clusters": "all",
     "platform": "tiktok",
     "category": "",
-    "genre": "",
+    "genre": "humanizer",
     "max_links": 2000,
     "keyword": "",
     "to_top": true,

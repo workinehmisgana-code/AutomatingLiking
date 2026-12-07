@@ -43,6 +43,7 @@ import BlockRules from '@/components/BlockRules'
 import ScrollX from '@/components/ScrollX'
 import PlatformLimits from '@/components/PlatformLimits'
 import ActiveProducts from '@/components/ActiveProducts'
+import PriorityServe from '@/components/PriorityServe'
 import GenreMix from '@/components/GenreMix'
 import VerifySettings from '@/components/VerifySettings'
 import { accountCreatedAt, accountAge, accountAgeWords } from '@/lib/tiktokId'
@@ -2258,6 +2259,7 @@ export default function AdminDashboard({
             {genreLabel(genre)} only
           </div>
           <ActiveProducts genre={genre} />
+          <PriorityServe genre={genre} />
           {/* ── THESE APPLY TO EVERY GENRE ── Said once, above them, so nobody
               changes one under Website and is surprised that Humanizer moved
               too. They are reachable from every switch position on purpose:
