@@ -462,6 +462,12 @@ DEFAULTS = {
         # harvest visits the accounts already feeding the website pool and files
         # what it finds back into it.
         "genre": "",
+        # Rank and filter by ACTIVE % (share of a channel's links not blocked).
+        # 'score' keeps the dashboard's own ranking; 'active' is highest % first.
+        # A range narrower than 0-100 drops channels with no active % at all.
+        "rank_by": "score",
+        "active_min": 0,
+        "active_max": 100,
         "dry_run": False,
         "upload": True,
     },
@@ -1724,8 +1730,28 @@ def build_harvest(s: dict) -> tuple[str, list[str], Path]:
     genre = str(s.get("genre", "")).strip().lower()
     if genre in GENRES:
         cmd += ["--genre", genre]
-    if str(s.get("accounts", "")).strip():
-        cmd += ["--accounts", str(s["accounts"]).strip()]
+    accounts = str(s.get("accounts", "")).strip()
+    if accounts:
+        cmd += ["--accounts", accounts]
+    # ACTIVE % — only meaningful for the dashboard's ranking; an accounts file
+    # is used as written. Out-of-range or swapped values are made sane here so
+    # the harvester never refuses the run over them.
+    rank_note = ""
+    if not accounts:
+        def pct(v, d):
+            try:
+                return max(0.0, min(100.0, float(v)))
+            except (TypeError, ValueError):
+                return d
+        lo, hi = pct(s.get("active_min", 0), 0.0), pct(s.get("active_max", 100), 100.0)
+        if lo > hi:
+            lo, hi = hi, lo
+        if s.get("rank_by") == "active":
+            cmd += ["--rank-by", "active"]
+            rank_note = " · by active %"
+        if lo > 0 or hi < 100:
+            cmd += ["--active-min", f"{lo:g}", "--active-max", f"{hi:g}"]
+            rank_note += f" · active {lo:g}-{hi:g}%"
     # No --headed: scrape_channels.py has no such flag and refuses the run over
     # it, and it never needed one — its browser is always on screen.
     if s.get("dry_run"):
@@ -1738,7 +1764,7 @@ def build_harvest(s: dict) -> tuple[str, list[str], Path]:
     # told apart.
     which = GENRE_LABELS.get(genre, genre) if genre in GENRES else "all genres"
     return (
-        f"Instagram channels · {which} · {int(s.get('limit', 50))} · {where}",
+        f"Instagram channels · {which} · {int(s.get('limit', 50))}{rank_note} · {where}",
         cmd,
         SCRAPER_DIR,
     )

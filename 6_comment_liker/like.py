@@ -123,15 +123,35 @@ LAUNCH_ARGS = [
     "--no-first-run",
     "--metrics-recording-only",
     "--disable-breakpad",
-    # Chromium keeps caches proportional to what it thinks it has. Told it is
-    # small, it keeps less; the pages here are visited once each, so a cache
-    # buys nothing anyway.
-    "--disk-cache-size=1",
+    # THE HTTP CACHE STAYS ON — it is most of the bandwidth. Every video page
+    # loads the same ~6 MB of TikTok JavaScript; the pages are different but the
+    # bundle is not. This used to be --disk-cache-size=1 ("each page is visited
+    # once, a cache buys nothing"), which re-downloaded that bundle on EVERY
+    # video. Measured on profile-a, five videos with the comments opened:
+    # 6.8 MB a video with the cache off, 0.4 MB with it on. 200 MB per profile
+    # is far more than the bundle needs and still bounded.
+    "--disk-cache-size=209715200",
     "--media-cache-size=1",
 ]
 
 # Resource types we never need. The comment panel is text and DOM.
 BLOCKED_RESOURCES = {"media", "image", "font"}
+
+# The same blocking as URL patterns, for Chromium's own blocker
+# (Network.setBlockedURLs over CDP). That is what launch_liker uses: Playwright's
+# route() — the type filter below — SWITCHES THE HTTP CACHE OFF for the whole
+# context, and with it every video re-downloads the whole JavaScript bundle.
+# Images go by extension and by TikTok's image-transform marker (tplv-), which
+# every avatar and cover URL carries whatever its extension.
+BLOCKED_URL_PATTERNS = [
+    # the video stream (see VIDEO_URL_BITS)
+    "*mime_type=video_mp4*", "*/video/tos/*", "*/obj/tos-*", "*.mp4*", "*.webm*",
+    "*v16-webapp*", "*v19-webapp*", "*/aweme/v1/play/*",
+    # images
+    "*.jpg*", "*.jpeg*", "*.png*", "*.webp*", "*.gif*", "*.avif*", "*.heic*", "*tplv-*",
+    # fonts
+    "*.woff2*", "*.woff*", "*.ttf*", "*.otf*",
+]
 
 # The video does NOT arrive as a "media" request — TikTok streams it through
 # fetch, so filtering on resource type alone lets the largest thing on the page
@@ -230,7 +250,12 @@ def launch_liker(
         # window can be full-size on the right monitor and still be behind
         # everything else.
         raise_window(ctx, profile)
-    if block_media:
+    if block_media and _block_with_cdp(ctx):
+        # Blocked by Chromium itself, cache intact. See BLOCKED_URL_PATTERNS.
+        pass
+    elif block_media:
+        # FALLBACK ONLY, if the CDP route failed: blocks by resource type, but
+        # route() turns the HTTP cache off, so each video costs ~6 MB more.
         def _filter(route):
             # Wrapped: an exception in a route handler leaves that request
             # hanging forever, and the page then never finishes loading — which
@@ -261,6 +286,60 @@ def launch_liker(
     return ctx
 
 
+def _block_page(ctx, page) -> None:
+    """Turn the URL blocking on for one page (a CDP session per page)."""
+    cdp = ctx.new_cdp_session(page)
+    cdp.send("Network.enable")
+    cdp.send("Network.setBlockedURLs", {"urls": BLOCKED_URL_PATTERNS})
+    ctx._liker_cdp[page] = cdp
+
+
+def _block_with_cdp(ctx) -> bool:
+    """Block media, images and fonts through Chromium's own URL blocker.
+
+    Unlike route(), this leaves the HTTP cache working, so TikTok's JavaScript
+    is downloaded once per profile instead of once per video. Covers the pages
+    open now and every page opened later. False if CDP is not available, and
+    the caller falls back to route().
+    """
+    try:
+        ctx._liker_cdp = {}
+        for pg in list(ctx.pages):
+            _block_page(ctx, pg)
+        if not ctx.pages:
+            _block_page(ctx, ctx.new_page())
+
+        def _on_page(pg):
+            try:
+                _block_page(ctx, pg)
+            except Exception:  # noqa: BLE001 - a page that closed at once
+                pass
+
+        ctx.on("page", _on_page)
+        return True
+    except Exception:  # noqa: BLE001
+        try:
+            del ctx._liker_cdp
+        except Exception:  # noqa: BLE001
+            pass
+        return False
+
+
+def _set_blocking(ctx, on: bool) -> bool:
+    """Lift (on=False) or restore the CDP blocking on every page. True if done."""
+    sessions = getattr(ctx, "_liker_cdp", None)
+    if not sessions:
+        return False
+    done = False
+    for cdp in list(sessions.values()):
+        try:
+            cdp.send("Network.setBlockedURLs", {"urls": BLOCKED_URL_PATTERNS if on else []})
+            done = True
+        except Exception:  # noqa: BLE001 - that page is gone
+            pass
+    return done
+
+
 def solve_captcha_here(page, verbose: bool = True) -> bool:
     """Solve the captcha with resource blocking lifted for the duration.
 
@@ -272,6 +351,7 @@ def solve_captcha_here(page, verbose: bool = True) -> bool:
     ctx = page.context
     handler = getattr(ctx, "_liker_filter", None)
     lifted = False
+    cdp_lifted = _set_blocking(ctx, False)
     if handler is not None:
         try:
             ctx.unroute("**/*", handler)
@@ -285,6 +365,8 @@ def solve_captcha_here(page, verbose: bool = True) -> bool:
             print(f"     solver error: {str(e)[:70]}")
         return False
     finally:
+        if cdp_lifted:
+            _set_blocking(ctx, True)
         if lifted:
             try:
                 ctx.route("**/*", handler)

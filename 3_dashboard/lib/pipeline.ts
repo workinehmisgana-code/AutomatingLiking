@@ -41,6 +41,7 @@ import {
   getServedTiktokUrls,
   savePipelineScans,
   prunePipelineScans,
+  unblockPriorityExhausted,
 } from './db'
 import { runHarvest } from './channelHarvest'
 import { buildAdminLinks } from './adminLinks'
@@ -234,7 +235,13 @@ async function extractTick(
         topLikes: r.top?.likes ?? null,
         hits: r.hits,
       }).catch(() => {})
-      if (r.ourCount > 0) withOurs++
+      if (r.ourCount > 0) {
+        withOurs++
+        // Priority serving blocked this link after its last try; that try's
+        // comment is up after all, so the block is lifted and the link locks
+        // to that product (lib/db unblockPriorityExhausted).
+        await unblockPriorityExhausted(r.url).catch(() => 0)
+      }
     }
   }
   await Promise.all(Array.from({ length: SCAN_CONCURRENCY }, worker))

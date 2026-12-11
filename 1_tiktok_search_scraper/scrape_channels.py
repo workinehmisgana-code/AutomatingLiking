@@ -75,6 +75,8 @@ from pathlib import Path
 from dotenv import load_dotenv
 from playwright.sync_api import sync_playwright, TimeoutError as PlaywrightTimeoutError
 
+import bandwidth
+
 load_dotenv()
 
 BROWSER_PROFILE_DIR = os.getenv("BROWSER_PROFILE_DIR", "./browser_profile")
@@ -872,11 +874,23 @@ def main():
         # the next batch as thumbnails come into view, so blocking images stops
         # it after the first screenful. So the filter is turned off for the
         # Instagram accounts and back on for the TikTok ones.
+        #
+        # Done through Chrome DevTools (bandwidth.CdpBlocker), which keeps the
+        # HTTP cache: page.route() switched it off, so every profile re-downloaded
+        # the site's whole JavaScript bundle. "Off" for Instagram now means
+        # pictures load — video, fonts and ad trackers are still refused there.
         MEDIA_GLOB = "**/*.{png,jpg,jpeg,gif,webp,svg,woff,woff2,ttf,mp4,webm}"
         blocking_media = False
+        bw_stats: dict = {}
+        blocker = bandwidth.CdpBlocker(context, bandwidth.decide_full, bw_stats)
+        use_cdp = blocker.install()
 
         def block_media(on: bool):
             nonlocal blocking_media
+            if use_cdp:
+                blocker.decide = bandwidth.decide_full if on else bandwidth.decide_keep_images
+                blocking_media = on
+                return
             if on == blocking_media:
                 return
             if on:
@@ -889,6 +903,8 @@ def main():
             blocking_media = on
 
         block_media(True)
+        print("Bandwidth: " + ("no videos, fonts or ad trackers (and no pictures on TikTok); "
+                               "scripts come from the cache" if use_cdp else "media blocked by route (cache off)"))
 
         handle_holder: dict = {}
         page.on("response", make_response_handler_shared(handle_holder))

@@ -163,6 +163,9 @@ interface BlockedRow {
   title: string
   /** Still in videos.json — i.e. unblocking actually brings it back. */
   inPool: boolean
+  /** Why it was blocked, when not by hand ('priority_exhausted'). */
+  reason?: string | null
+  reasonNote?: string | null
 }
 const BLOCKED_PAGE = 100
 
@@ -4438,6 +4441,15 @@ export default function AdminLinks({
                         </a>
                         {r.title && (
                           <span className="block truncate text-[11px] text-zinc-600">{r.title}</span>
+                        )}
+                        {r.reason && (
+                          <span
+                            className="block truncate text-[11px] text-amber-400/80"
+                            title={r.reasonNote ?? r.reason}
+                          >
+                            {r.reason === 'priority_exhausted' ? '🥇 ' : ''}
+                            {r.reasonNote ?? r.reason}
+                          </span>
                         )}
                       </span>
                       <button

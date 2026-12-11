@@ -1,8 +1,8 @@
 import { supportGuard } from "@/lib/support/auth";
 import { NextResponse } from "next/server";
-import { findUserByEmail, q, withDbRetry } from "@/lib/support/db";
 import { getProject } from "@/lib/support/projects";
 import { BillingError, formatMoney, providerFor } from "@/lib/support/providers";
+import { endAccessInDb } from "@/lib/support/accountSync";
 
 export const dynamic = "force-dynamic";
 export const maxDuration = 90;
@@ -202,44 +202,7 @@ async function revokeAccess({
   }
 
   // ── Account database ────────────────────────────────────────────────────
-  if (!project.databaseUrl) {
-    record("database", false, `${project.label} has no database configured.`);
-    return;
-  }
-  if (!email) {
-    record("database", false, "No customer email, so the account could not be found.");
-    return;
-  }
-
-  try {
-    const url = project.databaseUrl;
-    const user = await findUserByEmail(url, email);
-
-    if (!user) {
-      record("database", false, `No user in the ${project.label} database with that email.`);
-      return;
-    }
-
-    // Columns every site shares. Back to the free-tier ceiling of 600 words.
-    await withDbRetry(() =>
-      q(
-        url,
-        `UPDATE "user" SET credits = 0, "extraCredits" = 0, "subscriptionPlan" = NULL,
-                "subscriptionType" = NULL, "productId" = NULL, "nextResetDate" = NULL,
-                "maxWordsPerRequest" = 600
-          WHERE id = $1`,
-        [user.id],
-      ),
-    );
-
-    record(
-      "database",
-      true,
-      `Account stripped: ${(user.credits + user.extraCredits).toLocaleString()} credits zeroed, ${
-        user.subscriptionPlan ?? "plan"
-      } cleared, word limit back to 600.`,
-    );
-  } catch (error) {
-    record("database", false, error instanceof Error ? error.message : String(error));
-  }
+  // The money is back, so top-up credits go too. On Freemius sites the
+  // licence entitlement expires now as well (lib/support/accountSync).
+  await endAccessInDb(project, email, record, { zeroExtraCredits: true });
 }

@@ -84,38 +84,46 @@ check("  but YouTube gets it",
 #
 # For "all" that is None, so no tab is clicked and the mixed page is scraped as
 # it comes. Reading both means running it twice.
-print("\nYouTube's two tabs are two runs:")
+print("\nYouTube's tabs are one run, in one profile (All, then Shorts, then Videos):")
 y = dict(a.DEFAULTS["search"])
 y["platforms"] = ["youtube"]
 y["content"] = "all"
-check("  both tabs, Shorts first", a.search_runs(y), [("youtube", "shorts"), ("youtube", "videos")])
+check("  all three tabs are one sequence run", a.search_runs(y), [("youtube", "sequence")])
 y["content"] = "shorts"
 check("  one tab is one run", a.search_runs(y), [("youtube", "shorts")])
 y["content"] = "videos"
 check("  either one", a.search_runs(y), [("youtube", "videos")])
-# A settings file with nothing in it should not quietly scrape the mixed page.
 y["content"] = ""
-check("  and a missing choice still clicks tabs",
-      a.search_runs(y), [("youtube", "shorts"), ("youtube", "videos")])
+check("  and a missing choice still runs the sequence",
+      a.search_runs(y), [("youtube", "sequence")])
 
 y["content"] = "all"
 cmds = [a.build_search_for(y, pl, ct, True)[1] for pl, ct in a.search_runs(y)]
-check("  the first run asks for the Shorts tab", has(cmds[0], "--content shorts"), True)
-check("  the second for the Videos tab", has(cmds[1], "--content videos"), True)
-check("  and neither is left to the mixed page",
+check("  the run asks for the sequence", has(cmds[0], "--content sequence"), True)
+check("  and is not left to the mixed page alone",
       any("--content all" in " ".join(c) for c in cmds), False)
+
 titles = [a.build_search_for(y, pl, ct, True)[0] for pl, ct in a.search_runs(y)]
 # The genre is in the title too: genres are searched one after another, and
 # the job list is the only place that says which run belongs to which.
-check("  the job titles say which tab", titles,
-      ["Search · humanizer · youtube shorts · 3 phrase(s)",
-       "Search · humanizer · youtube videos · 3 phrase(s)"])
+check("  the job title says it is the sequence", titles,
+      ["Search · humanizer · youtube sequence · 3 phrase(s)"])
+
+print("\nInstagram harvest ranks and filters by active %:")
+h = dict(a.DEFAULTS["harvest"])
+check("  defaults add nothing", any(x.startswith("--active") or x == "--rank-by" for x in a.build_harvest(h)[1]), False)
+h.update(rank_by="active", active_min=80, active_max=30)
+hc = a.build_harvest(h)[1]
+check("  ranks by active", has(hc, "--rank-by active"), True)
+check("  a swapped range is put right", has(hc, "--active-min 30") and has(hc, "--active-max 80"), True)
+h["accounts"] = "x.txt"
+check("  an accounts file ignores both", any(x.startswith("--active") or x == "--rank-by" for x in a.build_harvest(h)[1]), False)
 
 print("\nother platforms are unaffected by the YouTube split:")
 y["platforms"] = ["tiktok", "youtube", "instagram"]
-check("  three platforms, four runs", len(a.search_runs(y)), 4)
+check("  three platforms, three runs", len(a.search_runs(y)), 3)
 check("  in order", a.search_runs(y),
-      [("tiktok", ""), ("youtube", "shorts"), ("youtube", "videos"), ("instagram", "")])
+      [("tiktok", ""), ("youtube", "sequence"), ("instagram", "")])
 
 print("\nand the two YouTube runs do not share a file:")
 y["output"] = "results/run.csv"
@@ -124,8 +132,8 @@ outs = [Path(a.build_search_for(y, pl, ct, True)[1][-1]).name for pl, ct in a.se
 # for two genres would otherwise write one file twice, and the second run
 # would overwrite the first - which reads as a scrape that found nothing.
 check("  the tab goes into the name too", outs,
-      ["run_humanizer_tiktok.csv", "run_humanizer_youtube_shorts.csv",
-       "run_humanizer_youtube_videos.csv", "run_humanizer_instagram.csv"])
+      ["run_humanizer_tiktok.csv", "run_humanizer_youtube_sequence.csv",
+       "run_humanizer_instagram.csv"])
 
 # ── several platforms at once ──────────────────────────────────────────────
 # scraper.py takes ONE --platform and writes ONE file, so "all of them" is four
@@ -151,13 +159,13 @@ except ValueError as e:
 lines = a.preview("search", s).split("\n")
 # Four lines, not three: YouTube is read a tab at a time, so it is two of
 # them. See the section on that below.
-check("  one preview line per run", len(lines), 4)
+check("  one preview line per run", len(lines), 3)
 check("  each naming its own platform",
       [l.split("--platform ")[1].split(" ")[0] for l in lines],
-      ["tiktok", "youtube", "youtube", "reddit"])
-check("  and the YouTube pair names its tabs",
+      ["tiktok", "youtube", "reddit"])
+check("  and the YouTube run is the tab sequence",
       [l.split("--content ")[1].split(" ")[0] for l in lines if "--content" in l],
-      ["shorts", "videos"])
+      ["sequence"])
 
 # TWO SCRAPERS MUST NOT SHARE A FILE. They run at the same time and the second
 # to finish would overwrite the first.

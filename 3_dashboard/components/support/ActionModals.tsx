@@ -355,15 +355,22 @@ export function CancelModal({
           subscriptionId: subscription.id,
           confirm: subscription.id,
           atPeriodEnd: canRevokeNow ? atPeriodEnd : true,
+          email: customerEmail,
         }),
       });
-      const data = (await response.json()) as { error?: string };
+      const data = (await response.json()) as {
+        error?: string;
+        steps?: { step: string; ok: boolean; detail: string }[];
+      };
       if (!response.ok) throw new Error(data.error ?? "Cancellation failed");
 
+      const db = data.steps?.find((s) => s.step === "database");
+      const dbNote = db ? ` Database: ${db.ok ? "" : "NOT updated — "}${db.detail}` : "";
       onDone(
-        (canRevokeNow && !atPeriodEnd) || alwaysImmediate
+        ((canRevokeNow && !atPeriodEnd) || alwaysImmediate
           ? `Cancelled the ${project.label} subscription for ${customerEmail} immediately; access has ended.`
-          : `Cancelled the ${project.label} subscription for ${customerEmail}; access continues until ${endDate}.`,
+          : `Cancelled the ${project.label} subscription for ${customerEmail}; access continues until ${endDate}.`) +
+          dbNote,
       );
     } catch (caught) {
       setError(caught instanceof Error ? caught.message : String(caught));

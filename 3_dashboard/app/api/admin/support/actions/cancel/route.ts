@@ -2,6 +2,7 @@ import { supportGuard } from "@/lib/support/auth";
 import { NextResponse } from "next/server";
 import { getProject } from "@/lib/support/projects";
 import { BillingError, providerFor } from "@/lib/support/providers";
+import { endAccessInDb, markCancelledInDb } from "@/lib/support/accountSync";
 
 export const dynamic = "force-dynamic";
 export const maxDuration = 90;
@@ -11,6 +12,8 @@ type Body = {
   subscriptionId?: string;
   /** true = keep access until the paid period ends; false = revoke now. */
   atPeriodEnd?: boolean;
+  /** The customer, so the product's own database follows the cancellation. */
+  email?: string;
   confirm?: string;
 };
 
@@ -48,9 +51,20 @@ export async function POST(request: Request) {
 
   try {
     const subscription = await provider.cancelSubscription(body.subscriptionId, atPeriodEnd);
+    // THE PRODUCT'S DATABASE TOO: access ending now is taken away there now;
+    // a period-end cancellation keeps the plan (they paid for it) and only marks
+    // what the database can record.
+    const steps: { step: string; ok: boolean; detail: string }[] = [];
+    const record = (step: string, ok: boolean, detail: string) => steps.push({ step, ok, detail });
+    if (atPeriodEnd) {
+      await markCancelledInDb(project, body.email, record, subscription?.currentPeriodEnd ?? null);
+    } else {
+      await endAccessInDb(project, body.email, record, { zeroExtraCredits: false });
+    }
     return NextResponse.json({
       ok: true,
       subscription,
+      steps,
       atPeriodEnd,
       downgradedToPeriodEnd: body.atPeriodEnd === false && !provider.capabilities.immediateCancellation,
     });

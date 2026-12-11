@@ -196,6 +196,11 @@ export function ensureClickedTable(): Promise<void> {
         -- NULL for TikTok and YouTube, whose URL already carries the handle.
         ALTER TABLE blocked_link ADD COLUMN IF NOT EXISTS account TEXT;
         CREATE INDEX IF NOT EXISTS blocked_link_account_idx ON blocked_link (account) WHERE account IS NOT NULL;
+        -- WHY IT WAS BLOCKED, when something other than an admin's click did it.
+        -- NULL is a hand block. 'priority_exhausted' is priority serving giving
+        -- up on a link (see PriorityServe); reason_note says what was tried.
+        ALTER TABLE blocked_link ADD COLUMN IF NOT EXISTS reason TEXT;
+        ALTER TABLE blocked_link ADD COLUMN IF NOT EXISTS reason_note TEXT;
 
         -- Links the platform no longer serves: deleted, made private, or taken
         -- down. Held apart from blocked_link because they are a different fact
@@ -1188,11 +1193,20 @@ export async function getVerifyLinksByUrls(urls: string[]): Promise<VerifyLinkRo
  * offering Instagram when there are no Instagram links is a filter that
  * silently empties the page.
  */
-export async function getVerifyPlatformCounts(): Promise<Record<string, number>> {
+export async function getVerifyPlatformCounts(genre = ''): Promise<Record<string, number>> {
   await ensureVerifyLinkTable()
-  const { rows } = await pool.query<{ p: string; n: number }>(
-    `SELECT ${VERIFY_PLATFORM_SQL} AS p, COUNT(*)::int AS n FROM verify_link GROUP BY 1`
-  )
+  // COUNTED IN THE GENRE THE TABLE SHOWS. Counted across every genre, the
+  // dropdown offered TikTok (286,484) on a Humanizer page with no rows at all —
+  // the links were real, just staged under other genres.
+  const { rows } = genre
+    ? await pool.query<{ p: string; n: number }>(
+        `SELECT ${VERIFY_PLATFORM_SQL} AS p, COUNT(*)::int AS n FROM verify_link
+          WHERE COALESCE(NULLIF(genre, ''), '${DEFAULT_GENRE}') = $1 GROUP BY 1`,
+        [genre]
+      )
+    : await pool.query<{ p: string; n: number }>(
+        `SELECT ${VERIFY_PLATFORM_SQL} AS p, COUNT(*)::int AS n FROM verify_link GROUP BY 1`
+      )
   const out: Record<string, number> = {}
   for (const r of rows) out[r.p] = r.n
   return out
@@ -1915,7 +1929,11 @@ export async function blockLink(url: string, genre?: GenreFor): Promise<void> {
 
 // Admin: block many URLs at once (bulk "block all filtered"). Also clears any
 // unrelated flags on them. Returns how many new blocks were added.
-export async function blockLinks(urls: string[], genre?: GenreFor): Promise<number> {
+export async function blockLinks(
+  urls: string[],
+  genre?: GenreFor,
+  why?: { reason: string; note?: string }
+): Promise<number> {
   // The table behind these cached reads is about to change; the next
   // reader rebuilds rather than being served last minute's answer.
   invalidate('blockedUrls')
@@ -1932,12 +1950,13 @@ export async function blockLinks(urls: string[], genre?: GenreFor): Promise<numb
   // A repeat block of an already-blocked link still fills a missing owner, but
   // only a genuinely new row counts as "added" (xmax = 0 on an insert).
   const { rows } = await pool.query<{ inserted: boolean }>(
-    `INSERT INTO blocked_link (url, genre, account)
-       SELECT * FROM unnest($1::text[], $2::text[], $3::text[])
+    `INSERT INTO blocked_link (url, genre, account, reason, reason_note)
+       SELECT x.url, x.genre, x.account, $4::text, $5::text
+         FROM unnest($1::text[], $2::text[], $3::text[]) AS x(url, genre, account)
      ON CONFLICT (url, genre) DO UPDATE SET account = EXCLUDED.account
        WHERE blocked_link.account IS NULL AND EXCLUDED.account IS NOT NULL
      RETURNING (xmax = 0) AS inserted`,
-    [clean, genres, accounts]
+    [clean, genres, accounts, why?.reason ?? null, why?.note ?? null]
   )
   await pool.query('DELETE FROM unrelated_link WHERE url = ANY($1::text[])', [clean]).catch(() => {})
   return rows.filter((r) => r.inserted).length
@@ -5059,6 +5078,10 @@ export interface BlockedLinkRow {
   title: string
   /** Which genre's pool this block applies to. */
   genre: string
+  /** Why, when it was not a hand block (e.g. 'priority_exhausted'). */
+  reason: string | null
+  /** The reason in words: what was tried. */
+  reasonNote: string | null
 }
 
 /** `AND b.genre = $n` when a genre is given, else nothing. */
@@ -5093,13 +5116,21 @@ export async function getBlockedLinksPage(opts: {
                     LEFT JOIN link_title t ON t.url = b.url ${where}`
   const { rows: cnt } = await pool.query<{ n: string }>(countSql, params)
 
-  const sql = `SELECT b.url, b.blocked_at, COALESCE(t.title, '') AS title, b.genre
+  const sql = `SELECT b.url, b.blocked_at, COALESCE(t.title, '') AS title, b.genre,
+                      b.reason, b.reason_note
                FROM blocked_link b
                LEFT JOIN link_title t ON t.url = b.url
                ${where}
                ORDER BY ${order}
                LIMIT $${params.length + 1} OFFSET $${params.length + 2}`
-  const { rows } = await pool.query<{ url: string; blocked_at: Date; title: string; genre: string }>(
+  const { rows } = await pool.query<{
+    url: string
+    blocked_at: Date
+    title: string
+    genre: string
+    reason: string | null
+    reason_note: string | null
+  }>(
     sql,
     [...params, Math.max(1, Math.min(500, opts.limit)), Math.max(0, opts.offset)]
   )
@@ -5110,6 +5141,8 @@ export async function getBlockedLinksPage(opts: {
       blockedAt: r.blocked_at.toISOString(),
       title: r.title ?? '',
       genre: r.genre,
+      reason: r.reason ?? null,
+      reasonNote: r.reason_note ?? null,
     })),
   }
 }
@@ -5899,9 +5932,19 @@ export interface PriorityServe {
   order: string[]
   /** Serves per product on one link before it moves on to the next product. */
   tries: number
+  /**
+   * PER GENRE: block a link once every product has had its tries and none of
+   * ours was found (true), or start again from the top product (false/absent).
+   */
+  blockExhausted: Record<string, boolean>
 }
 
-export const DEFAULT_PRIORITY_SERVE: PriorityServe = { enabled: false, order: [], tries: 3 }
+export const DEFAULT_PRIORITY_SERVE: PriorityServe = {
+  enabled: false,
+  order: [],
+  tries: 3,
+  blockExhausted: { humanizer: true },
+}
 const PRIORITY_KEY = 'priority_serve'
 
 export function clampPriorityServe(v: unknown): PriorityServe {
@@ -5912,10 +5955,20 @@ export function clampPriorityServe(v: unknown): PriorityServe {
     if (id && !order.includes(id)) order.push(id)
   }
   const t = Math.round(Number(o.tries))
+  // A setting saved before the switch existed reads as the default.
+  let blockExhausted: Record<string, boolean> = { ...DEFAULT_PRIORITY_SERVE.blockExhausted }
+  if (o.blockExhausted && typeof o.blockExhausted === 'object') {
+    blockExhausted = {}
+    for (const [g, on] of Object.entries(o.blockExhausted as Record<string, unknown>)) {
+      const key = String(g).trim().toLowerCase()
+      if (key) blockExhausted[key] = on === true
+    }
+  }
   return {
     enabled: o.enabled === true,
     order,
     tries: Number.isFinite(t) ? Math.min(1000, Math.max(1, t)) : DEFAULT_PRIORITY_SERVE.tries,
+    blockExhausted,
   }
 }
 
@@ -5954,8 +6007,10 @@ export function choosePriorityProduct(
   candidates: readonly string[],
   s: Pick<PriorityServe, 'order' | 'tries'>,
   found: Record<string, number>,
-  served: Record<string, number>
-): { product: string; locked: boolean } | null {
+  served: Record<string, number>,
+  /** Block when every product is used up (the genre's switch); else go round again. */
+  blockExhausted = true
+): PriorityPick | null {
   const ranked = priorityOrder(candidates, s.order)
   if (ranked.length === 0) return null
   // LOCKED: one of ours was found on the video.
@@ -5968,12 +6023,109 @@ export function choosePriorityProduct(
       bestN = n
     }
   }
-  if (best) return { product: best, locked: true }
-  // TRYING: the first product that has not had its turn in the current round.
+  if (best) return { product: best, locked: true, exhausted: false }
+  // EXHAUSTED: every product has had its tries and none of OURS is on the
+  // video — of any product, active or not, so a link that does carry one of
+  // our comments is never given up on. The link is not served again (see
+  // retirePriorityExhausted).
   const tries = Math.max(1, s.tries)
+  const anyFound = Object.values(found).some((n) => n > 0)
+  if (blockExhausted && !anyFound && ranked.every((p) => (served[p] ?? 0) >= tries)) {
+    return { product: ranked[ranked.length - 1], locked: false, exhausted: true }
+  }
+  // TRYING: the first product that has not had its turn in the current round
+  // (with blocking off, past the last product it starts again from the top).
   const round = Math.min(...ranked.map((p) => Math.floor((served[p] ?? 0) / tries)))
   const product = ranked.find((p) => (served[p] ?? 0) < tries * (round + 1)) ?? ranked[0]
-  return { product, locked: false }
+  return { product, locked: false, exhausted: false }
+}
+
+/** Is blocking used-up links on for the genre these products belong to? */
+export function priorityBlocksFor(s: Pick<PriorityServe, 'blockExhausted'>, candidates: readonly string[]): boolean {
+  const genre = candidates.length ? genreOfProduct(candidates[0]) : DEFAULT_GENRE
+  return s.blockExhausted?.[genre] === true
+}
+
+export interface PriorityPick {
+  product: string
+  /** One of ours was found on the link: this product and no other. */
+  locked: boolean
+  /** Every product had its tries and nothing of ours was found: serve nothing. */
+  exhausted: boolean
+}
+
+/** Why a link was blocked by priority serving (blocked_link.reason). */
+export const PRIORITY_EXHAUSTED_REASON = 'priority_exhausted'
+
+/**
+ * A link that priority serving gave up on, and was blocked for it, turned out
+ * to carry one of our comments after all — the last try's comment, read by the
+ * served-link check after the block. The block is lifted, and the link is
+ * locked to that product on its next serve. Hand blocks are never touched.
+ */
+export async function unblockPriorityExhausted(url: string): Promise<number> {
+  await ensureClickedTable()
+  const { rowCount } = await pool.query(
+    'DELETE FROM blocked_link WHERE url = $1 AND reason = $2',
+    [url, PRIORITY_EXHAUSTED_REASON]
+  )
+  if (rowCount) invalidate('blockedUrls')
+  return rowCount ?? 0
+}
+
+/** How many links priority serving has blocked, per genre. */
+export async function getPriorityBlockedCounts(): Promise<Record<string, number>> {
+  await ensureClickedTable()
+  const { rows } = await pool.query<{ genre: string; n: number }>(
+    'SELECT genre, COUNT(*)::int AS n FROM blocked_link WHERE reason = $1 GROUP BY genre',
+    [PRIORITY_EXHAUSTED_REASON]
+  )
+  const out: Record<string, number> = {}
+  for (const r of rows) out[r.genre] = r.n
+  return out
+}
+
+export interface PriorityBlockedLink {
+  url: string
+  genre: string
+  blockedAt: string
+  title: string
+  note: string | null
+}
+
+/** The links priority serving blocked, newest first. One genre, or all. */
+export async function getPriorityBlockedLinks(
+  genre = '',
+  limit = 2000
+): Promise<PriorityBlockedLink[]> {
+  await ensureClickedTable()
+  const params: unknown[] = [PRIORITY_EXHAUSTED_REASON, Math.max(1, Math.min(5000, limit))]
+  let where = 'b.reason = $1'
+  if (genre && isGenre(genre)) {
+    params.push(genre)
+    where += ` AND b.genre = $${params.length}`
+  }
+  const { rows } = await pool.query<{
+    url: string
+    genre: string
+    blocked_at: Date
+    title: string
+    reason_note: string | null
+  }>(
+    `SELECT b.url, b.genre, b.blocked_at, COALESCE(t.title, '') AS title, b.reason_note
+       FROM blocked_link b LEFT JOIN link_title t ON t.url = b.url
+      WHERE ${where}
+      ORDER BY b.blocked_at DESC
+      LIMIT $2`,
+    params
+  )
+  return rows.map((r) => ({
+    url: r.url,
+    genre: r.genre,
+    blockedAt: r.blocked_at.toISOString(),
+    title: r.title ?? '',
+    note: r.reason_note ?? null,
+  }))
 }
 
 /** The priority rule for one link, read from the database. */
@@ -5981,7 +6133,7 @@ export async function pickPriorityProductForUrl(
   url: string,
   candidates: readonly string[],
   s?: PriorityServe
-): Promise<{ product: string; locked: boolean } | null> {
+): Promise<PriorityPick | null> {
   const setting = s ?? (await getPriorityServe())
   await ensureClickedTable()
   const [f, c] = await Promise.all([
@@ -6000,7 +6152,7 @@ export async function pickPriorityProductForUrl(
   for (const r of f.rows) found[r.product] = r.n
   const served: Record<string, number> = {}
   for (const r of c.rows) served[r.product] = r.n
-  return choosePriorityProduct(candidates, setting, found, served)
+  return choosePriorityProduct(candidates, setting, found, served, priorityBlocksFor(setting, candidates))
 }
 
 /** Stable 32-bit hash of a string — same URL, same number, every process. */
@@ -6031,15 +6183,22 @@ export async function pickFairProductForUrl(
 ): Promise<string | null> {
   // The revive rule first (see ReviveRule): a covered link goes to its product
   // whatever leads it, and a reserved product stays off every other link.
-  const products = await applyReviveRule(url, candidates).catch(() => [...candidates])
-  if (products.length === 0) return null
-
-  // PRIORITY SERVING, when the admin has it on (see PriorityServe above).
+  // PRIORITY SERVING, when the admin has it on (see PriorityServe above) —
+  // TIKTOK LINKS ONLY: every other platform keeps the usual pick.
+  //
+  // It REPLACES the revive rule on those links, so it runs on the full list.
+  // A reserved revive product would otherwise be the only product on the links
+  // it covers (and those links blocked after its tries, the top products never
+  // tried) and missing from every other link (blocked before it was tried).
   const priority = await getPriorityServe().catch(() => null)
-  if (priority?.enabled) {
-    const pick = await pickPriorityProductForUrl(url, products, priority).catch(() => null)
+  if (priority?.enabled && platformFromUrl(url) === 'tiktok' && candidates.length > 0) {
+    const pick = await pickPriorityProductForUrl(url, candidates, priority).catch(() => null)
+    if (pick?.exhausted) return null
     if (pick) return pick.product
   }
+
+  const products = await applyReviveRule(url, candidates).catch(() => [...candidates])
+  if (products.length === 0) return null
 
   // Ordered, so the hash maps a URL to the same product on every call. The
   // active list arrives in whatever order the query returned it.

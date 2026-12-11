@@ -6,7 +6,7 @@ import { headers } from 'next/headers'
 import { auth } from '@/lib/auth'
 import { profileGate } from '@/lib/profileGate'
 import { isProduct, platformFromUrl, CLICK_PLATFORMS, VERIFY_VIDEO_URL, VERIFY_GATE_ENABLED } from '@/lib/config'
-import { serveCommentReliably } from '@/lib/serveComment'
+import { serveCommentReliably, retirePriorityExhausted } from '@/lib/serveComment'
 import { inRemovalMode } from '@/lib/commentRemoval'
 import {
   getClickedUrls,
@@ -120,6 +120,9 @@ export async function POST(req: NextRequest) {
       : await serveCommentReliably(url)
 
     await recordClick(userId, url, searchQuery, platform, served.product, served.comment)
+    // Priority serving: the last product's last try on this link was just
+    // served with none of ours found — block the link, reason recorded.
+    await retirePriorityExhausted(url)
     // While "only links with none of ours" is on the permanent record is
     // ignored when serving, so without this the same link comes back on every
     // fetch of the session. Recorded alongside, never instead: the permanent

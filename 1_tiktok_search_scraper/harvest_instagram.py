@@ -101,7 +101,33 @@ def api(env: dict, path: str, payload=None, token_key="UPLOAD_SECRET", timeout=1
 GENRES = ("humanizer", "website", "slides")
 
 
-def ranked_instagram(env: dict, limit: int, genre: str = "") -> list[dict]:
+def by_active(channels: list[dict], rank_by: str = "score",
+              active_min: float = 0, active_max: float = 100) -> list[dict]:
+    """Keep the channels whose active % is in [active_min, active_max], and
+    optionally re-rank them by active % instead of the dashboard's score.
+
+    Active % is the share of a channel's judged links that are still active
+    rather than blocked. A channel with no judged links has no active % at all;
+    it is kept only while the range is the full 0-100, because "unknown" is not
+    "inside 40-80". Ranking by active puts the highest first, ties broken by the
+    dashboard's own score, and the unknowns last.
+    """
+    narrowed = active_min > 0 or active_max < 100
+    if narrowed:
+        channels = [
+            c for c in channels
+            if c.get("activePct") is not None and active_min <= c["activePct"] <= active_max
+        ]
+    if rank_by == "active":
+        channels = sorted(
+            channels,
+            key=lambda c: (c.get("activePct") is None, -(c.get("activePct") or 0), -(c.get("score") or 0)),
+        )
+    return channels
+
+
+def ranked_instagram(env: dict, limit: int, genre: str = "", rank_by: str = "score",
+                     active_min: float = 0, active_max: float = 100) -> list[dict]:
     """The dashboard's ranked Instagram channels, best first.
 
     With a genre, only the channels that belong to it. A channel's genre is its
@@ -117,6 +143,8 @@ def ranked_instagram(env: dict, limit: int, genre: str = "") -> list[dict]:
     channels = [c for c in (d.get("channels") or []) if c.get("platform") == "instagram"]
     if genre:
         channels = [c for c in channels if (c.get("genre") or "humanizer") == genre]
+    # The active-% range is a filter too, so it also comes before the limit.
+    channels = by_active(channels, rank_by, active_min, active_max)
     return channels[:limit] if limit else channels
 
 
@@ -180,7 +208,20 @@ def main() -> int:
     ap.add_argument("--genre", default="", type=lambda v: v.strip().lower(),
                     help="only harvest channels of this product genre, and stage "
                          "their posts into it (blank = every genre)")
+    # RANK AND FILTER BY ACTIVE %: the share of a channel's links still active
+    # rather than blocked, as the dashboard's channel table shows it.
+    ap.add_argument("--rank-by", choices=("score", "active"), default="score",
+                    help="order channels by the dashboard's overall score (default) "
+                         "or by active %% (highest first)")
+    ap.add_argument("--active-min", type=float, default=0,
+                    help="only channels whose active %% is at least this (0-100)")
+    ap.add_argument("--active-max", type=float, default=100,
+                    help="only channels whose active %% is at most this (0-100)")
     args = ap.parse_args()
+    args.active_min = max(0.0, min(100.0, args.active_min))
+    args.active_max = max(0.0, min(100.0, args.active_max))
+    if args.active_min > args.active_max:
+        ap.error(f"--active-min {args.active_min:g} is above --active-max {args.active_max:g}")
 
     env = load_env()
 
@@ -194,14 +235,24 @@ def main() -> int:
         print(f"[1/3] using {accounts_file}")
     else:
         where = f" in {args.genre}" if args.genre else ""
+        narrowed = args.active_min > 0 or args.active_max < 100
+        if narrowed:
+            where += f", active {args.active_min:g}-{args.active_max:g}%"
+        if args.rank_by == "active":
+            where += ", ranked by active %"
         print(f"[1/3] asking the dashboard for its ranked Instagram channels{where}…")
-        channels = ranked_instagram(env, args.limit, args.genre)
+        channels = ranked_instagram(env, args.limit, args.genre, args.rank_by,
+                                    args.active_min, args.active_max)
         channel_genre = {
             str(c.get("handle", "")).lstrip("@").lower(): (c.get("genre") or "humanizer")
             for c in channels
         }
         if not channels:
-            if args.genre:
+            if narrowed:
+                print(f"      no Instagram channel{where} — widen the active % range.")
+                print("      (a channel with no judged links has no active % and is left out "
+                      "whenever the range is narrower than 0-100)")
+            elif args.genre:
                 # Said plainly, because an empty genre is the likely answer long
                 # before a missing token is: a genre with no Instagram links yet
                 # has no channels to rank.
@@ -226,7 +277,10 @@ def main() -> int:
             encoding="utf-8",
         )
         print(f"      {len(channels)} channel(s) -> {accounts_file.name}")
-        print(f"      best: {', '.join(c['handle'] for c in channels[:5])}")
+        def tag(c: dict) -> str:
+            pct = c.get("activePct")
+            return f"{c['handle']} ({pct}% active)" if pct is not None else f"{c['handle']} (active ?)"
+        print(f"      best: {', '.join(tag(c) for c in channels[:5])}")
 
     before_file = newest_csv()
     before = urls_in(before_file)

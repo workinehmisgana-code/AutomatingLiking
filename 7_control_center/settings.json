@@ -1,15 +1,14 @@
 {
   "search": {
     "platforms": [
-      "youtube"
+      "tiktok"
     ],
-    "genre": "humanizer",
+    "genre": "link-in-bio",
     "run_genres": [
       "humanizer",
       "website",
       "slides",
-      "link-in-bio",
-      "study-helper"
+      "link-in-bio"
     ],
     "queries_by_genre": {
       "humanizer": "humanizer\nAI text humanizer\nbypass AI detector\nai paraphraser\nnaturalwrite humanizer\ngrubbyai humanizer\nwalterwritesai humanizer\nwritehuman humanizer\nLegitWriter humanizer\npaperbleach humanizer\nmaskai humanizer\nundetectableai humanizer\nverva humanizer\naihumanizer\nturnitin detector\ngptzero detector\noriginalityai detector\npangram detector",
@@ -46,13 +45,16 @@
     "limit": 2500,
     "accounts": "",
     "genre": "humanizer",
+    "rank_by": "score",
+    "active_min": 0,
+    "active_max": 100,
     "dry_run": false,
     "upload": true
   },
   "liker": {
     "source": "dashboard",
     "links": "",
-    "cluster_by": "rank",
+    "cluster_by": "combined",
     "clusters": "all",
     "platform": "tiktok",
     "genre": "humanizer",
@@ -61,10 +63,10 @@
     "target": "products",
     "users": "purifytext, purify text,\u03c1\u03c5r\u0456f\u0443t\u0435xt,\u03c1\u03c5r\u0456f\u0443 t\u0435xt, \u03c1\u03c5r\u0456f\u0443t\u0435xt, acoustictext, acoustic text, prohumanly,  pro humanly, cohumanly, humlexic,kinprose,cocodly, co codly",
     "profiles": "c,g,h,e,b,f,d,j,i,o,n,q,l,r,s,t,u,a",
-    "at_once": 6,
+    "at_once": 8,
     "links_per_account": 300,
     "links_per_account_max": 400,
-    "relay_own_copy": true,
+    "relay_own_copy": false,
     "warmup_likes": 5,
     "drop_limit": 10,
     "rest_minutes": 60,

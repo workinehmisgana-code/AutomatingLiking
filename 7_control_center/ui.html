@@ -413,7 +413,23 @@
             <input type="text" id="h_accounts"
               title="Blank asks the dashboard for its ranked Instagram channels. A path here skips that and uses your file instead, in the order it is written."
               placeholder="blank = the dashboard's ranked channels"></label>
+          <label class="f"><span>Rank channels by</span>
+            <select id="h_rank_by"
+              title="Overall score is the dashboard's ranking (links, hearts, posting frequency and active %, 25% each). Active % puts the channels with the highest share of links still active (not blocked) first.">
+              <option value="score">Overall score (dashboard ranking)</option>
+              <option value="active">Active % — highest first</option>
+            </select>
+          </label>
+          <label class="f"><span>Active % from</span>
+            <input type="number" id="h_active_min" min="0" max="100" step="5"
+              title="Only channels whose active % (links not blocked) is at least this. 0 = no lower limit."></label>
+          <label class="f"><span>Active % to</span>
+            <input type="number" id="h_active_max" min="0" max="100" step="5"
+              title="Only channels whose active % is at most this. 100 = no upper limit. Any range narrower than 0–100 leaves out channels that have no active % yet."></label>
         </div>
+        <p class="note">Active % = share of a channel's links still active rather than blocked.
+           The range and ranking apply before <i>Channels this run</i>, and only to the dashboard's
+           ranking — an accounts file is used as written.</p>
         <div class="checks" style="margin-top:14px">
           <label class="c"><input type="checkbox" id="h_upload">
             Stage what it finds on Links to verify</label>
@@ -874,6 +890,7 @@ const FIELDS = {
   assist: { profiles:'a_profiles', genre:'a_genre', count:'a_count', check_minutes:'a_check_minutes',
             emoji:'a_emoji', split:'a_split', in_sentence:'a_in_sentence', quote:'a_quote' },
   harvest:{ limit:'h_limit', accounts:'h_accounts', genre:'h_genre',
+            rank_by:'h_rank_by', active_min:'h_active_min', active_max:'h_active_max',
             dry_run:'h_dry_run', upload:'h_upload' },
   liker:  { source:'k_source', links:'k_links', cluster_by:'k_cluster_by',
             clusters:'k_clusters', platform:'k_platform', genre:'k_genre',

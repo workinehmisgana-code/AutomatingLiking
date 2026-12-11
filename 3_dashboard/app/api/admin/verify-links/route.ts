@@ -109,7 +109,7 @@ export async function GET(req: NextRequest) {
     const genre = isGenre(genreParam) ? genreParam : ''
     const [{ rows, total, totalAll }, platformCounts, genreCounts, harvestCheck] = await Promise.all([
       getVerifyLinks(limit, page * limit, title, accounts, platform, genre),
-      getVerifyPlatformCounts().catch(() => ({}) as Record<string, number>),
+      getVerifyPlatformCounts(genre).catch(() => ({}) as Record<string, number>),
       getVerifyGenreCounts().catch(() => ({}) as Record<string, number>),
       // Whether the automatic harvest can still sort what it finds — shown as
       // a warning on this page while it cannot.

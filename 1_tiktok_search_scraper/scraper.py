@@ -24,6 +24,8 @@ from urllib.parse import urlsplit
 from dotenv import load_dotenv
 from playwright.sync_api import sync_playwright, TimeoutError as PlaywrightTimeoutError
 
+import bandwidth
+
 load_dotenv()
 
 # ── Config (read from .env, with sensible fallbacks) ──────────────────────────
@@ -132,12 +134,22 @@ def launch_args(base: list[str]) -> list[str]:
 
 
 def install_bandwidth_saver(context, platform: str) -> None:
-    """Refuse everything the search does not need, on every tab of this browser."""
+    """Refuse everything the search does not need, on every tab of this browser.
+
+    Through Chrome DevTools (bandwidth.CdpBlocker), NOT context.route(): a route
+    switches the browser's HTTP cache off, so every page re-downloaded the
+    site's whole JavaScript bundle — most of what a run downloaded. route() is
+    only the fallback when DevTools cannot be reached."""
     if not SAVE_BANDWIDTH:
         print(f"[*] Bandwidth   : full page loads ({platform}) — --full-load")
         return
+    if bandwidth.CdpBlocker(context, bandwidth.decide_full, _BW_STATS).install():
+        print("[*] Bandwidth   : saving — no pictures, videos, fonts or ad trackers are "
+              "downloaded; scripts come from the cache")
+        return
     context.route("**/*", _bw_route)
-    print("[*] Bandwidth   : saving — no pictures, videos, fonts or ad trackers are downloaded")
+    print("[*] Bandwidth   : saving — no pictures, videos, fonts or ad trackers are downloaded "
+          "(fallback: cache off)")
 
 
 def bandwidth_report() -> None:

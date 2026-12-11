@@ -14,7 +14,7 @@ import {
   isTestUser,
 } from '@/lib/db'
 import { isProduct, platformFromUrl, CLICK_PLATFORMS, VERIFY_VIDEO_URL, VERIFY_GATE_ENABLED } from '@/lib/config'
-import { serveCommentReliably } from '@/lib/serveComment'
+import { serveCommentReliably, retirePriorityExhausted } from '@/lib/serveComment'
 import { inRemovalMode } from '@/lib/commentRemoval'
 
 export const dynamic = 'force-dynamic'
@@ -107,6 +107,9 @@ export async function POST(req: NextRequest) {
       : await serveCommentReliably(url)
 
     await recordClick(userId, url, searchQuery, platform, served.product, served.comment)
+    // Priority serving: the last product's last try on this link was just
+    // served with none of ours found — block the link, reason recorded.
+    await retirePriorityExhausted(url)
     // How long since this user's previous link (lib/db recordLinkPace). The
     // phone's own tap-to-tap time when the app sends one (newer APKs), else the
     // server's. Never allowed to fail the click.

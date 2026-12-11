@@ -6,6 +6,8 @@ import {
   pickFairProductForUrl,
   getPriorityServe,
   pickPriorityProductForUrl,
+  blockLinks,
+  PRIORITY_EXHAUSTED_REASON,
   getProductCommentSettings,
   getTopCommentsForProduct,
   getLinkCommentTexts,
@@ -273,35 +275,76 @@ export async function productOrderForUrl(
   // So a genre with nothing written returns no comment, and the click is
   // recorded with no product. An empty clipboard is the right answer here.
   const inGenre = new Set(productsInGenre(genre))
+  const genreProducts = allowed.filter((p) => inGenre.has(p))
+
+  // PRIORITY SERVING (lib/db PriorityServe), TikTok links only. STRICTLY IN
+  // ORDER: the link is served the one product the rule picks and nothing else —
+  // no falling through to a lower product while a higher one still has tries,
+  // even when the pick has nothing written for this audience. Locked links get
+  // their locked product; a link every product has had its tries on gets none.
+  //
+  // It replaces the revive rule on these links (see pickFairProductForUrl), so
+  // it weighs the genre's full product list.
+  const priority = await getPriorityServe().catch(() => null)
+  if (priority?.enabled && platform === 'tiktok' && genreProducts.length > 0) {
+    const pick = await pickPriorityProductForUrl(url, genreProducts, priority).catch(() => null)
+    // Every product had its tries and none of ours is on it: nothing is served
+    // (and the click route blocks the link — retirePriorityExhausted).
+    if (pick?.exhausted) return { category, order: [] }
+    if (pick) return { category, order: [pick.product] }
+  }
+
   // And the revive rule (lib/db ReviveRule) — here as well as in the fair pick,
   // so the fallback loop below cannot hand a covered link to another product,
   // or a reserved product to a link it does not cover.
-  const products = await applyReviveRule(
-    url,
-    allowed.filter((p) => inGenre.has(p))
-  ).catch(() => allowed.filter((p) => inGenre.has(p)))
+  const products = await applyReviveRule(url, genreProducts).catch(() => genreProducts)
   if (products.length === 0) return { category, order: [] }
-
-  // PRIORITY SERVING (lib/db PriorityServe): a link LOCKED to the product whose
-  // comment was found on it is served that product and nothing else — not even
-  // when it has nothing written for this audience. A link still being tried
-  // falls back down the admin's list, as the usual order does.
-  const priority = await getPriorityServe().catch(() => null)
-  if (priority?.enabled) {
-    const pick = await pickPriorityProductForUrl(url, products, priority).catch(() => null)
-    if (pick?.locked) return { category, order: [pick.product] }
-    if (pick) {
-      const ranked = [...priority.order.filter((p) => products.includes(p)),
-        ...products.filter((p) => !priority.order.includes(p)).sort()]
-      return { category, order: [pick.product, ...ranked.filter((p) => p !== pick.product)] }
-    }
-  }
 
   const first = await pickFairProductForUrl(url, products).catch(() => null)
   if (!first) return { category, order: [] }
 
   // The fair pick first, then the rest in their configured order.
   return { category, order: [first, ...products.filter((p) => p !== first)] }
+}
+
+/**
+ * PRIORITY SERVING GIVES UP ON A LINK: every product in the list has been
+ * served its tries on it and no comment of ours has been found. The link is
+ * blocked — so it is not served again for ANY product — with the reason and
+ * what was tried recorded on the block.
+ *
+ * Called after each click is recorded, so the block lands the moment the last
+ * product's last try is served. That try's own comment is read by the
+ * served-link check later; if it turns up, the check lifts this block
+ * (unblockPriorityExhausted) and the link is locked to that product instead.
+ *
+ * TikTok only, and only while priority serving is on. Returns whether it
+ * blocked. Never throws.
+ */
+export async function retirePriorityExhausted(url: string): Promise<boolean> {
+  try {
+    if (platformFromUrl(url) !== 'tiktok') return false
+    const priority = await getPriorityServe()
+    if (!priority.enabled) return false
+    // The same products the serve path weighs for this link.
+    const genre = await genreOfUrl(url).catch(() => DEFAULT_GENRE)
+    const inGenre = new Set(productsInGenre(genre))
+    // The genre's FULL list, as the serve path weighs it: priority serving
+    // replaces the revive rule, so every product must have had its tries.
+    const products = (await activeProductsForPlatform('tiktok')).filter((p) => inGenre.has(p))
+    if (products.length === 0) return false
+    const pick = await pickPriorityProductForUrl(url, products, priority)
+    if (!pick?.exhausted) return false
+    const ranked = [...priority.order.filter((p) => products.includes(p)),
+      ...products.filter((p) => !priority.order.includes(p)).sort()]
+    const note =
+      `Priority serving: ${ranked.join(' → ')} each served ${priority.tries}× ` +
+      `on this link and no comment of ours was found.`
+    await blockLinks([url], undefined, { reason: PRIORITY_EXHAUSTED_REASON, note })
+    return true
+  } catch {
+    return false
+  }
 }
 
 /** The top list or the audience bank, product by product. Each is asked for

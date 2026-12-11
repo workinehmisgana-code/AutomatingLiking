@@ -4,6 +4,7 @@ import { findUserByEmail, q, withDbRetry } from "@/lib/support/db";
 import { getProject } from "@/lib/support/projects";
 import { BillingError, formatMoney, providerFor } from "@/lib/support/providers";
 import { isMonthly, isYearly, quoteYearlyToMonthly } from "@/lib/support/intervalDowngrade";
+import { MONTHLY_TYPE } from "@/lib/support/accountSync";
 
 export const dynamic = "force-dynamic";
 export const maxDuration = 120;
@@ -303,7 +304,8 @@ async function capCredits(
             url,
             `UPDATE "user" SET credits = $2, "productId" = $3,
                     "subscriptionPlan" = COALESCE($4, "subscriptionPlan"),
-                    "maxWordsPerRequest" = COALESCE($5, "maxWordsPerRequest")
+                    "maxWordsPerRequest" = COALESCE($5, "maxWordsPerRequest"),
+                    "subscriptionType" = COALESCE($6, "subscriptionType")
               WHERE id = $1`,
             [
               user.id,
@@ -311,15 +313,20 @@ async function capCredits(
               body.newProductId ?? null,
               body.newPlanName ? body.newPlanName.toLowerCase() : null,
               typeof body.newMaxWords === "number" ? body.newMaxWords : null,
+              // Yearly → monthly: the account is billed monthly from now on.
+              // (nextResetDate is the monthly credit reset, the same for both,
+              // so it stays.)
+              body.toMonthly ? MONTHLY_TYPE : null,
             ],
           ),
         );
         record(
           "database",
           true,
-          capped < user.credits
+          (capped < user.credits
             ? `Credits capped from ${user.credits.toLocaleString()} to ${capped.toLocaleString()}.`
-            : `Credits left at ${capped.toLocaleString()} (already under the new plan).`,
+            : `Credits left at ${capped.toLocaleString()} (already under the new plan).`) +
+            (body.toMonthly ? ` Marked ${MONTHLY_TYPE} (was ${user.subscriptionType ?? "unset"}).` : ""),
         );
       }
     } catch (error) {
