@@ -101,3 +101,6 @@ desktop.ini
 
 # Account-liker relay: the shared link list and each turn's links (7_control_center)
 6_comment_liker/relay/
+
+# 24-hour search sessions: which phrases each search has finished (7_control_center)
+7_control_center/search_sessions.json

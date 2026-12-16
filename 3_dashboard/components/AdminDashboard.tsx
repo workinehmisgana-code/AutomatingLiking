@@ -3812,6 +3812,51 @@ function UserCard({
       setEditingPay(false)
     }
   }
+  /**
+   * Set their comment pay from the links they clicked: the "Links clicked per
+   * day" total × 0.85, divided by 2. Same write as ✎ Edit comment pay (a
+   * comment adjustment, in COMMENT_PAY_RATE-birr units), so their referrer's
+   * commission moves with it; videos, reposts and their own referral pay stay.
+   */
+  const CLICK_PAY_FACTOR = 0.85
+  const clicksTotal = u.dailyClicks.reduce((s, r) => s + r.count, 0)
+  async function payFromClicks() {
+    if (!pending) return
+    const target = (clicksTotal * CLICK_PAY_FACTOR) / 2
+    const others = pending.total - pending.comments.birr
+    const deltaComments = Math.round((target - pending.comments.birr) / COMMENT_PAY_RATE)
+    const newComment = pending.comments.birr + deltaComments * COMMENT_PAY_RATE
+    if (deltaComments === 0) {
+      alert(`Comment pay is already ${fmtBirr(pending.comments.birr)} birr ` +
+        `(${clicksTotal} clicks × ${CLICK_PAY_FACTOR} ÷ 2 = ${fmtBirr(target)} birr).`)
+      return
+    }
+    const refDelta = deltaComments * REFERRAL_PAY_RATE
+    if (!confirm(
+      `${clicksTotal} links clicked × ${CLICK_PAY_FACTOR} ÷ 2 = ${fmtBirr(target)} birr.\n\n` +
+        `Comment pay ${fmtBirr(pending.comments.birr)} → ${fmtBirr(newComment)} birr` +
+        (newComment !== target ? ` (written in ${COMMENT_PAY_RATE}-birr units)` : '') + `.\n` +
+        `Pending pay ${fmtBirr(pending.total)} → ${fmtBirr(others + newComment)} birr; ` +
+        `their referral and other pay stay at ${fmtBirr(others)} birr.` +
+        (referredBy
+          ? `\n\nTheir referrer ${referredBy.name ?? ''} earns ${Math.round(REFERRAL_SHARE * 100)}% of this, ` +
+            `so their commission changes by ${refDelta > 0 ? '+' : ''}${fmtBirr(refDelta)} birr too.`
+          : '')
+    )) return
+    setEditingPay(true)
+    try {
+      const res = await fetch('/api/admin/pay-adjust', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ userId: u.id, commentBirr: Math.max(0, target) }),
+      })
+      const d = await res.json().catch(() => ({}))
+      if (!res.ok) { alert(d?.error || 'Could not change the pending pay.'); return }
+      payRouter.refresh()
+    } finally {
+      setEditingPay(false)
+    }
+  }
   // A submission is "unapproved" while it's unpaid AND the admin hasn't approved
   // this user's pending pay yet. Once approved (or paid) it's no longer unapproved.
   const approvedPending = !!pending?.approved
@@ -4738,6 +4783,17 @@ function UserCard({
                   className="text-[11px] text-zinc-400 hover:text-white border border-zinc-700 hover:border-zinc-500 rounded px-1.5 py-0.5 disabled:opacity-40"
                 >
                   {editingPay ? '…' : '✎ Edit comment pay'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void payFromClicks()}
+                  disabled={editingPay || !pending || clicksTotal === 0}
+                  title={`Set their comment pay to the "Links clicked per day" total × ${CLICK_PAY_FACTOR} ÷ 2 ` +
+                    `(${clicksTotal} × ${CLICK_PAY_FACTOR} ÷ 2 = ${fmtBirr((clicksTotal * CLICK_PAY_FACTOR) / 2)} birr). ` +
+                    'Asks before saving.'}
+                  className="text-[11px] text-zinc-400 hover:text-white border border-zinc-700 hover:border-zinc-500 rounded px-1.5 py-0.5 disabled:opacity-40"
+                >
+                  🖱 Pay from clicks
                 </button>
               </span>
             </div>

@@ -8,6 +8,7 @@
     "start": "next start"
   },
   "dependencies": {
+    "@anthropic-ai/sdk": "^1.21.0",
     "@vercel/blob": "^0.27.0",
     "better-auth": "^1.6.25",
     "imapflow": "^1.0.191",

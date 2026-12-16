@@ -904,5 +904,36 @@ check("  and no call to it comes before the checks",
 check("  every start commits first", start_src.count("commit()") >= 5, True)
 
 
+# ── the 24-hour search session ─────────────────────────────────────────────
+#
+# Started again within 24 hours, a search runs only the phrases it has not
+# finished, and the run that finishes the last one uploads the MERGED set of
+# every run — not just its own leftovers, which in replace mode would remove
+# the links the earlier runs found.
+print("\nthe 24-hour search session:")
+import tempfile as _tf  # noqa: E402
+_real_sf = a.SEARCH_SESSIONS_FILE
+a.SEARCH_SESSIONS_FILE = Path(_tf.mkdtemp()) / "sessions.json"
+try:
+    _ss = {**a.DEFAULTS["search"], "genre": "humanizer", "output": "",
+           "queries_by_genre": {"humanizer": "alpha\nbeta\ngamma"}}
+    _se = a.search_session_open(_ss, "tiktok", "")
+    check("  a first Start opens a new session", (_se["skip"], _se["resumed"]), ([], False))
+    a.session_mark_done(_se["key"], ["alpha"])
+    _se = a.search_session_open(_ss, "tiktok", "")
+    check("  the next Start resumes it", (_se["skip"], _se["resumed"]), (["alpha"], True))
+    _cmd = a.build_search_for(_ss, "tiktok", "", False, skip=_se["skip"])[1]
+    _q = _cmd[_cmd.index("--query") + 1:_cmd.index("--query") + 3]
+    check("  and searches only the leftover phrases", (_q, "alpha" in _cmd), (["beta", "gamma"], False))
+    _d = a._read_sessions()
+    _d[_se["key"]]["started"] -= 25 * 3600
+    a._write_sessions(_d)
+    check("  after 24 hours a Start is a new session",
+          a.search_session_open(_ss, "tiktok", "")["skip"], [])
+    a.search_session_open({**_ss, "resume_24h": False}, "tiktok", "")
+    check("  with resume off no session is kept", a.search_sessions_listing(), [])
+finally:
+    a.SEARCH_SESSIONS_FILE = _real_sf
+
 print(f"\n{'all correct' if FAILS == 0 else str(FAILS) + ' FAILED'}")
 sys.exit(0 if FAILS == 0 else 1)

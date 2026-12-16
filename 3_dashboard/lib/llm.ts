@@ -20,6 +20,7 @@ import {
   type LlmProvider,
 } from './config'
 import { getLlmModel } from './db'
+import Anthropic from '@anthropic-ai/sdk'
 
 type Msg = { role: 'system' | 'user' | 'assistant'; content: string }
 
@@ -52,7 +53,8 @@ async function chosenModel(): Promise<LlmModel> {
  * batch is sent to Groq; it fails the way a Gemini failure would anyway.
  */
 export async function llmTakesBigBatches(): Promise<boolean> {
-  return llmProvider(await chosenModel()) === 'gemini'
+  // Claude too: a 1M-token context and up to 128k tokens out.
+  return llmProvider(await chosenModel()) !== 'groq'
 }
 
 /** Forget the cached choice — called when the setting is changed. */
@@ -64,6 +66,7 @@ export function forgetLlmModelCache(): void {
 export const LLM_KEY_ENV: Record<LlmProvider, string> = {
   groq: 'GROQ_API_KEY',
   gemini: 'GEMINI_API_KEY',
+  anthropic: 'ANTHROPIC_API_KEY',
 }
 
 function apiKeyFor(provider: LlmProvider): string {
@@ -226,6 +229,104 @@ async function callGemini(c: Call): Promise<string> {
   return text
 }
 
+// ── Claude (Anthropic) ──────────────────────────────────────────────────────
+//
+// Through the official SDK. What differs from the other two, each one a 400 or
+// an empty answer if missed:
+//
+//   the system prompt goes in `system`, not in the messages;
+//   NO temperature: Claude Sonnet 5.5 rejects non-default sampling values with a 400, so
+//   the caller's temperature is not sent;
+//   THINKING IS ALWAYS ON and its tokens come out of max_tokens - the same
+//   problem as Gemini 3.x, met the same way: headroom on top of what the
+//   caller asked for. Effort 'low' keeps the thinking short; every call here is
+//   a short comment, a reply or a classification, not a hard problem;
+//   no JSON mode without a schema, so JSON is asked for in the system prompt
+//   and anything around the object (a code fence) is cut away before the
+//   caller's JSON.parse sees it.
+//
+// Streamed and collected with finalMessage(): the biggest batch asks for 60k
+// tokens, and a non-streamed request that long risks the HTTP timeout.
+//
+// REFUSALS: the server-side fallback is on ("default" routes a declined request
+// to a model suited to that category, inside the same call). A refusal that
+// survives it is a TryNext, so the next model on the list is asked.
+
+/** Thinking room on top of the caller's answer budget. */
+const CLAUDE_THINKING_HEADROOM = 4096
+/** Claude Sonnet 5.5's output ceiling. */
+const CLAUDE_MAX_OUTPUT = 128_000
+
+const JSON_ONLY =
+  'Respond with a single valid JSON object and nothing else: no prose before or after it, no code fences.'
+
+let anthropicClient: { key: string; client: Anthropic } | null = null
+function anthropicFor(apiKey: string): Anthropic {
+  if (!anthropicClient || anthropicClient.key !== apiKey) {
+    // One retry inside the SDK; after that the fallback list takes over.
+    anthropicClient = { key: apiKey, client: new Anthropic({ apiKey, maxRetries: 1 }) }
+  }
+  return anthropicClient.client
+}
+
+/** The JSON object in a reply, without a fence or prose around it. */
+function bareJson(text: string): string {
+  const t = text.trim().replace(/^```(?:json)?\s*/i, '').replace(/```\s*$/, '').trim()
+  const start = t.indexOf('{')
+  const end = t.lastIndexOf('}')
+  return start >= 0 && end > start ? t.slice(start, end + 1) : t
+}
+
+async function callClaude(c: Call): Promise<string> {
+  const systemParts = c.messages.filter((m) => m.role === 'system').map((m) => m.content)
+  if (c.jsonObject) systemParts.push(JSON_ONLY)
+  const messages: Anthropic.Beta.BetaMessageParam[] = c.messages
+    .filter((m) => m.role !== 'system')
+    .map((m) => ({ role: m.role === 'assistant' ? 'assistant' : 'user', content: m.content }))
+
+  let msg: Anthropic.Beta.BetaMessage
+  try {
+    msg = await anthropicFor(c.apiKey)
+      .beta.messages.stream(
+        {
+          model: c.model,
+          max_tokens: Math.min(c.maxTokens + CLAUDE_THINKING_HEADROOM, CLAUDE_MAX_OUTPUT),
+          ...(systemParts.length ? { system: systemParts.join('\n\n') } : {}),
+          messages,
+          output_config: { effort: 'low' },
+          betas: ['server-side-fallback-2026-07-01'],
+          fallbacks: 'default',
+        },
+        { timeout: c.timeoutMs }
+      )
+      .finalMessage()
+  } catch (e) {
+    // Quota, overload, a server error, a dropped connection or a timeout: the
+    // next model may well work. A bad request or a bad key would not.
+    if (
+      e instanceof Anthropic.RateLimitError ||
+      e instanceof Anthropic.InternalServerError ||
+      e instanceof Anthropic.APIConnectionError
+    ) {
+      throw new TryNext(`Claude ${e instanceof Anthropic.APIError ? e.status ?? '' : ''} on ${c.model}: ${e.message}`.trim())
+    }
+    if (e instanceof Anthropic.APIError && (e.status === 529 || e.status === 503)) {
+      throw new TryNext(`Claude ${e.status} (overloaded) on ${c.model}`)
+    }
+    throw e instanceof Anthropic.APIError ? new Error(`Claude ${e.status ?? ''} on ${c.model}: ${e.message}`) : e
+  }
+
+  if (msg.stop_reason === 'refusal') {
+    const why = msg.stop_details?.category ?? 'no category'
+    throw new TryNext(`Claude declined on ${c.model} (${why})`)
+  }
+  const text = msg.content
+    .map((b) => (b.type === 'text' ? b.text : ''))
+    .join('')
+  if (!text) throw new TryNext(`Claude returned nothing on ${c.model} (${msg.stop_reason ?? 'no reason'})`)
+  return c.jsonObject ? bareJson(text) : text
+}
+
 /**
  * Ask the chosen model, falling back to the others.
  *
@@ -280,7 +381,12 @@ export async function llmChat(opts: {
       apiKey,
     }
     try {
-      const content = provider === 'gemini' ? await callGemini(call) : await callGroq(call)
+      const content =
+        provider === 'gemini'
+          ? await callGemini(call)
+          : provider === 'anthropic'
+            ? await callClaude(call)
+            : await callGroq(call)
       return { content, model }
     } catch (e) {
       if (e instanceof TryNext) {

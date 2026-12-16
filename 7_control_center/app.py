@@ -436,6 +436,14 @@ DEFAULTS = {
         # never stops to ask for a login — several run at once instead of all
         # waiting for the one profile signed in to Google.
         "youtube_no_login": False,
+        # A 24-HOUR SEARCH SESSION per genre + platform (+ YouTube tab). Started
+        # again within 24 hours of the session's first run, a search picks up
+        # where it stopped and runs only the phrases not finished yet. When the
+        # last phrase is done, everything the session found (every run of it)
+        # is merged and uploaded in upload_mode — so the dashboard's links are
+        # replaced by the whole 24-hour set, not by the last run's leftovers.
+        # Off: every Start is a full search, as before.
+        "resume_24h": True,
     },
     # COMMENT BY HAND (comment_assist.py): you post every comment yourself; the
     # window opens the account on the genre's links and hands you each comment.
@@ -1642,14 +1650,44 @@ def output_for(s: dict, platform: str, content: str, many: bool) -> str:
     return str(path.with_name(f"{path.stem}_{tag}{path.suffix or '.csv'}"))
 
 
-def build_search_for(s: dict, platform: str, content: str = "",
-                     many: bool = False) -> tuple[str, list[str], Path]:
-    """One run: one platform, and for YouTube one tab."""
+def search_terms(s: dict, platform: str) -> tuple[list[str], list[str]]:
+    """What one run searches for: (phrases, product names).
+
+    REDDIT: the first REDDIT_KEYWORDS phrases only, then the genre's product
+    names. A product-name search keeps only posts that mention the name
+    exactly (scraper.py --exact-mention); one that finds none moves on.
+    """
     queries = queries_for(s)
     if not queries:
         raise ValueError(
             f"Give at least one search phrase for {GENRE_LABELS.get(genre_of(s), genre_of(s))}."
         )
+    products: list[str] = []
+    if platform == "reddit":
+        queries = queries[:REDDIT_KEYWORDS]
+        refresh_genres()
+        products = [p for p in GENRE_PRODUCTS.get(genre_of(s), [])
+                    if p.lower() not in {q.lower() for q in queries}]
+    return queries, products
+
+
+def build_search_for(s: dict, platform: str, content: str = "",
+                     many: bool = False, skip=(), part: int = 0
+                     ) -> tuple[str, list[str], Path]:
+    """One run: one platform, and for YouTube one tab.
+
+    `skip`: phrases a 24-hour session has already finished (search_session),
+    left out of this run. `part`: this run's number in that session, added to a
+    typed output name so a resumed run does not overwrite the earlier file.
+    """
+    queries, products = search_terms(s, platform)
+    total = len(queries) + len(products)
+    gone = {str(p).casefold() for p in skip}
+    if gone:
+        queries = [q for q in queries if q.casefold() not in gone]
+        products = [p for p in products if p.casefold() not in gone]
+        if not queries and not products:
+            raise ValueError("Every phrase of this search session is done already.")
     cmd = _py(SCRIPTS["search"]) + ["--platform", platform]
     # Start searching at once: no "log in, then press Enter" stop on TikTok or
     # Instagram. The Chrome profile keeps the logins; Instagram waits by itself
@@ -1659,16 +1697,10 @@ def build_search_for(s: dict, platform: str, content: str = "",
     # trackers are downloaded — the search reads only the page's markup.
     if s.get("save_bandwidth") is False:
         cmd += ["--full-load"]
-    # REDDIT: the first REDDIT_KEYWORDS phrases only, then the genre's product
-    # names. A product-name search keeps only posts that mention the name
-    # exactly (scraper.py --exact-mention); one that finds none moves on.
-    products: list[str] = []
-    if platform == "reddit":
-        queries = queries[:REDDIT_KEYWORDS]
-        refresh_genres()
-        products = [p for p in GENRE_PRODUCTS.get(genre_of(s), [])
-                    if p.lower() not in {q.lower() for q in queries}]
-    cmd += ["--query"] + queries + products
+    if not queries:
+        # Only product names left (Reddit): --query needs something first.
+        queries, products = products, products
+    cmd += ["--query"] + queries + [p for p in products if p not in queries]
     if products:
         cmd += ["--exact-mention"] + products
     if int(s.get("min", 0)) > 0:
@@ -1680,12 +1712,18 @@ def build_search_for(s: dict, platform: str, content: str = "",
     if platform == "youtube" and content:
         cmd += ["--content", content]
     out = output_for(s, platform, content, many)
+    if out and part > 1:
+        p_ = Path(out)
+        out = str(p_.with_name(f"{p_.stem}_part{part}{p_.suffix or '.csv'}"))
     if out:
         cmd += ["--output", out]
     what = f"{platform} {content}".strip()
-    title = f"Search · {genre_of(s)} · {what} · {len(queries)} phrase(s)"
+    n_q = len([q for q in queries if q not in products])
+    title = f"Search · {genre_of(s)} · {what} · {n_q} phrase(s)"
     if platform == "reddit":
         title += f" + {len(products)} product name(s)" if products else " (product names unknown — dashboard not reached)"
+    if gone:
+        title += f" · resuming, {len(queries) + len([p for p in products if p not in queries])} of {total} left"
     return title, cmd, SCRAPER_DIR
 
 
@@ -1697,6 +1735,216 @@ def build_search(s: dict) -> tuple[str, list[str], Path]:
         raise ValueError("Tick at least one platform.")
     platform, content = runs[0]
     return build_search_for(s, platform, content, many=len(runs) > 1)
+
+
+# ── 24-hour search sessions ────────────────────────────────────────────────
+#
+# One per genre + platform (+ YouTube tab). It remembers which phrases are
+# done and which CSV files its runs wrote, so a Start within 24 hours of its
+# first run searches only what is left, and the last run uploads the MERGED
+# set of every run (search_session_close).
+SEARCH_SESSIONS_FILE = HERE / "search_sessions.json"
+SESSION_HOURS = 24
+_sessions_lock = threading.Lock()
+
+
+def session_key(genre: str, platform: str, content: str = "") -> str:
+    return f"{genre}|{platform}|{content or ''}"
+
+
+def _read_sessions() -> dict:
+    try:
+        d = json.loads(SEARCH_SESSIONS_FILE.read_text(encoding="utf-8"))
+        return d if isinstance(d, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _write_sessions(d: dict) -> None:
+    try:
+        SEARCH_SESSIONS_FILE.write_text(json.dumps(d, indent=2), encoding="utf-8")
+    except OSError:
+        pass
+
+
+def _session_live(sess, now: float | None = None) -> bool:
+    """Open and younger than SESSION_HOURS."""
+    if not isinstance(sess, dict) or sess.get("completed_at"):
+        return False
+    now = time.time() if now is None else now
+    return now - float(sess.get("started", 0) or 0) < SESSION_HOURS * 3600
+
+
+def session_done_for(s: dict, platform: str, content: str = "") -> list[str]:
+    """The phrases an open session has finished — read only (the preview)."""
+    if not s.get("resume_24h", True):
+        return []
+    with _sessions_lock:
+        sess = _read_sessions().get(session_key(genre_of(s), platform, content))
+    if not _session_live(sess):
+        return []
+    try:
+        q, pr = search_terms(s, platform)
+    except ValueError:
+        return []
+    done = {str(p).casefold() for p in sess.get("done", [])}
+    mine = [p for p in q + pr if p.casefold() in done]
+    # Every phrase done: the next Start is a new session, not an empty run.
+    return [] if len(mine) >= len(set(x.casefold() for x in q + pr)) else mine
+
+
+def search_session_open(s: dict, platform: str, content: str = "",
+                        job_running=None) -> dict:
+    """The session a Start runs in: the open one, or a new one.
+
+    Returns {"key", "skip", "part", "resumed", "started"}. `job_running(id)`
+    says whether a job id is still going — a second Start of the same search
+    while the first is running would search the same leftovers twice.
+    """
+    key = session_key(genre_of(s), platform, content)
+    q, pr = search_terms(s, platform)
+    phrases = list(dict.fromkeys(q + pr))
+    now = time.time()
+    with _sessions_lock:
+        d = _read_sessions()
+        sess = d.get(key)
+        if not s.get("resume_24h", True):
+            sess = None
+        if _session_live(sess, now):
+            if job_running and sess.get("job") and job_running(sess["job"]):
+                raise ValueError(
+                    f"This search ({key.replace('|', ' · ').strip(' ·')}) is still running — "
+                    "stop it first, or wait for it.")
+            done = {str(p).casefold() for p in sess.get("done", [])}
+            left = [p for p in phrases if p.casefold() not in done]
+            if left:
+                sess["phrases"] = phrases
+                sess["runs"] = int(sess.get("runs", 1) or 1) + 1
+                d[key] = sess
+                _write_sessions(d)
+                skip = [p for p in phrases if p.casefold() in done]
+                return {"key": key, "skip": skip, "part": sess["runs"],
+                        "resumed": True, "started": sess["started"]}
+        sess = {"genre": genre_of(s), "platform": platform, "content": content or "",
+                "started": now, "phrases": phrases, "done": [], "files": [], "runs": 1}
+        if s.get("resume_24h", True):
+            d[key] = sess
+        else:
+            d.pop(key, None)
+        _write_sessions(d)
+        return {"key": key, "skip": [], "part": 1, "resumed": False, "started": now}
+
+
+def _session_update(key: str, fn) -> dict | None:
+    with _sessions_lock:
+        d = _read_sessions()
+        sess = d.get(key)
+        if not isinstance(sess, dict):
+            return None
+        fn(sess)
+        d[key] = sess
+        _write_sessions(d)
+        return dict(sess)
+
+
+def session_mark_done(key: str, phrases) -> None:
+    def f(sess):
+        have = list(sess.get("done", []))
+        low = {p.casefold() for p in have}
+        for p in phrases:
+            if p and p.casefold() not in low:
+                have.append(p)
+                low.add(p.casefold())
+        sess["done"] = have
+    _session_update(key, f)
+
+
+def session_add_file(key: str, path: str, job_id: str = "") -> None:
+    def f(sess):
+        files = list(sess.get("files", []))
+        if path and path not in files:
+            files.append(path)
+        sess["files"] = files
+        if job_id:
+            sess["job"] = job_id
+    _session_update(key, f)
+
+
+def session_left(key: str) -> tuple[list[str], dict | None]:
+    with _sessions_lock:
+        sess = _read_sessions().get(key)
+    if not isinstance(sess, dict):
+        return [], None
+    done = {str(p).casefold() for p in sess.get("done", [])}
+    return [p for p in sess.get("phrases", []) if p.casefold() not in done], sess
+
+
+def merge_session_csvs(files: list[str], dest: Path) -> int:
+    """Every run's CSV in one file, one row per URL (the first run's row wins:
+    it is the earlier phrase's rank). Returns the rows written."""
+    import csv as _csv
+    fields: list[str] = []
+    rows: list[dict] = []
+    seen: set[str] = set()
+    for fp in files:
+        try:
+            with open(fp, encoding="utf-8", errors="ignore", newline="") as f:
+                rd = _csv.DictReader(f)
+                for name in rd.fieldnames or []:
+                    if name not in fields:
+                        fields.append(name)
+                for r in rd:
+                    url = (r.get("url") or "").strip()
+                    if not url or url in seen:
+                        continue
+                    seen.add(url)
+                    rows.append(r)
+        except OSError:
+            continue
+    if not fields:
+        fields = ["search_query", "search_rank", "url", "like_count",
+                  "posted_date", "title", "scraped_at"]
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    with open(dest, "w", encoding="utf-8", newline="") as f:
+        w = _csv.DictWriter(f, fieldnames=fields, extrasaction="ignore")
+        w.writeheader()
+        w.writerows(rows)
+    return len(rows)
+
+
+def search_sessions_listing() -> list[dict]:
+    """The open sessions, for the window."""
+    now = time.time()
+    with _sessions_lock:
+        d = _read_sessions()
+    out = []
+    for key, sess in d.items():
+        if not _session_live(sess, now):
+            continue
+        phrases = sess.get("phrases", [])
+        done = {str(p).casefold() for p in sess.get("done", [])}
+        n_done = len([p for p in phrases if p.casefold() in done])
+        out.append({
+            "key": key, "genre": sess.get("genre", ""), "platform": sess.get("platform", ""),
+            "content": sess.get("content", ""), "started": sess.get("started", 0),
+            "hours_left": round(max(0.0, SESSION_HOURS - (now - float(sess.get("started", 0))) / 3600), 1),
+            "done": n_done, "total": len(phrases), "runs": sess.get("runs", 1),
+            "files": len(sess.get("files", [])),
+        })
+    out.sort(key=lambda x: x["key"])
+    return out
+
+
+def forget_search_sessions(key: str = "") -> int:
+    with _sessions_lock:
+        d = _read_sessions()
+        n = len(d) if not key else int(key in d)
+        if key:
+            d.pop(key, None)
+        else:
+            d = {}
+        _write_sessions(d)
+    return n
 
 
 def build_upload(s: dict) -> tuple[str, list[str], Path]:
@@ -2097,9 +2345,14 @@ def preview(tool: str, s: dict) -> str:
             if not plan:
                 raise ValueError("Tick at least one platform.")
             many = len(plan) > 1
-            return "\n".join(
-                " ".join(build_search_for(sg, pl, ct, many)[1][1:]) for sg, pl, ct in plan
-            )
+            lines = []
+            for sg, pl, ct in plan:
+                skip = session_done_for(sg, pl, ct)
+                line = " ".join(build_search_for(sg, pl, ct, many, skip=skip)[1][1:])
+                if skip:
+                    line = f"# resuming the 24-hour session: {len(skip)} phrase(s) done already\n{line}"
+                lines.append(line)
+            return "\n".join(lines)
         if tool == "assist":
             names = assist_profiles(s)
             return "\n".join(
@@ -2476,6 +2729,7 @@ class Handler(BaseHTTPRequestHandler):
                 "settings": load_settings(),
                 "tools": tool_health(),
                 "running": RUNNER.running(),
+                "search_sessions": search_sessions_listing(),
             })
             return
         if u.path == "/api/logins":
@@ -2685,29 +2939,51 @@ class Handler(BaseHTTPRequestHandler):
                 # AND ONE SET PER GENRE when several are ticked to run together:
                 # each genre's runs use that genre's phrases and upload into
                 # that genre's pool (search_plan).
+                def _running(jid: str) -> bool:
+                    j_ = RUNNER.get(jid)
+                    return bool(j_ and not j_.finished())
                 try:
                     plan = search_plan(s["search"])
                     if not plan:
                         raise ValueError("Tick at least one platform.")
                     many = len(plan) > 1
-                    built = [build_search_for(sg, pl, ct, many)
-                             for sg, pl, ct in plan]
+                    for sg, pl, ct in plan:
+                        search_terms(sg, pl)        # a genre with no phrases fails here, before any session moves
+                    sessions = [search_session_open(sg, pl, ct, _running)
+                                for sg, pl, ct in plan]
+                    built = [build_search_for(sg, pl, ct, many, skip=se["skip"], part=se["part"])
+                             for (sg, pl, ct), se in zip(plan, sessions)]
                 except ValueError as e:
                     self._json({"error": str(e)}, 400)
                     return
                 commit()
                 started = []
-                for (sg, plat, _content), (title, cmd, cwd) in zip(plan, built):
+                for (sg, plat, _content), (title, cmd, cwd), se in zip(plan, built, sessions):
                     job = RUNNER.start(tool, title, cmd, cwd)
                     started.append(job.id)
+                    sess = None
+                    if sg.get("resume_24h", True):
+                        q_i = cmd.index("--query") + 1
+                        ran = []
+                        while q_i < len(cmd) and not str(cmd[q_i]).startswith("--"):
+                            ran.append(str(cmd[q_i]))
+                            q_i += 1
+                        sess = {"key": se["key"], "phrases": ran, "resumed": se["resumed"],
+                                "started": se["started"]}
+                        session_add_file(se["key"], "", job.id)
+                        if se["resumed"]:
+                            job.write(
+                                f"[*] resuming the 24-hour search session started "
+                                f"{datetime.fromtimestamp(se['started']).strftime('%Y-%m-%d %H:%M')}: "
+                                f"{len(se['skip'])} phrase(s) done already, {len(ran)} left")
                     # Each search chains its OWN upload, of its OWN file. A
                     # second job rather than one job doing two things: two logs,
                     # two exit codes, and an upload you can stop without killing
                     # the scrape that is still running next to it.
-                    if sg.get("upload_after"):
+                    if sg.get("upload_after") or sess:
                         threading.Thread(
                             target=_watch_search,
-                            args=(job, dict(sg), plat),
+                            args=(job, dict(sg), plat, sess),
                             daemon=True,
                         ).start()
                 self._json({"ok": True, "job": started[0], "jobs": started})
@@ -2751,6 +3027,10 @@ class Handler(BaseHTTPRequestHandler):
                 self._json({"error": "no such job"}, 404)
                 return
             self._json({"ok": job.stop()})
+            return
+
+        if u.path == "/api/search-sessions/forget":
+            self._json({"ok": True, "forgot": forget_search_sessions(str(body.get("key") or ""))})
             return
 
         if u.path == "/api/stop-all":
@@ -2846,7 +3126,14 @@ def _snapshot_csv(path: Path, at_least: int) -> tuple[Path | None, int]:
     return None, 0
 
 
-def _watch_search(search_job: Job, settings: dict, platform: str = "") -> None:
+# Every platform starts each phrase with this header (YouTube once per tab).
+QUERY_HEAD_RE = __import__("re").compile(r"^Query (\d+)/(\d+): '")
+QUERY_NAMED_DONE_RE = __import__("re").compile(
+    r"^\[\*\] Query '(.*)': [\d,]+ URLs collected|Warning: collected [\d,]+ URLs for '(.*)' ")
+
+
+def _watch_search(search_job: Job, settings: dict, platform: str = "",
+                  session: dict | None = None) -> None:
     """Upload what a search has found EVERY TIME ONE OF ITS KEYWORDS FINISHES,
     then the whole file once it is done (_chain_upload).
 
@@ -2855,7 +3142,13 @@ def _watch_search(search_job: Job, settings: dict, platform: str = "") -> None:
     running is folded into the next one, which sends everything found so far
     (the file is cumulative, so nothing is skipped and the pool dedups by URL).
     """
-    each = bool(settings.get("upload_each_keyword", True))
+    each = bool(settings.get("upload_each_keyword", True)) and bool(settings.get("upload_after"))
+    # THE SESSION'S BOOKKEEPING: which phrases this run finished, by position.
+    # A phrase is done once the next one's header shows, or (not on YouTube,
+    # which prints a done line per tab) once its own done line does.
+    ran = list((session or {}).get("phrases") or [])
+    cur = 0             # 1-based index of the phrase being searched
+    youtube = platform == "youtube"
     seen = 0
     path: Path | None = None
     done_q = 0          # keywords finished
@@ -2873,7 +3166,25 @@ def _watch_search(search_job: Job, settings: dict, platform: str = "") -> None:
                 # A new file — a new run (another browser profile) starts over.
                 path = raw if raw.is_absolute() else (Path(search_job.cwd) / raw).resolve()
                 done_q = sent_q = sent_rows = 0
-            elif QUERY_DONE_RE.match(ln.strip()):
+                if session:
+                    session_add_file(session["key"], str(path))
+                continue
+            st = ln.strip()
+            if session and ran:
+                h = QUERY_HEAD_RE.match(st)
+                if h:
+                    i = int(h.group(1))
+                    if i > cur:
+                        if cur:
+                            session_mark_done(session["key"], ran[:i - 1])
+                        cur = i
+                elif not youtube:
+                    nd = QUERY_NAMED_DONE_RE.search(st)
+                    if nd:
+                        session_mark_done(session["key"], [nd.group(1) or nd.group(2) or ""])
+                    elif st.startswith("[!] No posts after") and 0 < cur <= len(ran):
+                        session_mark_done(session["key"], [ran[cur - 1]])
+            if QUERY_DONE_RE.match(st):
                 done_q += 1
         over = search_job.finished()
         if current is not None and current.finished() and current_rows:
@@ -2907,13 +3218,28 @@ def _watch_search(search_job: Job, settings: dict, platform: str = "") -> None:
         time.sleep(1)
     if current is not None and current_rows and current.status == "done":
         ok_rows = max(ok_rows, current_rows)
+    if session and search_job.status == "done":
+        session_mark_done(session["key"], ran)
     # What actually reached the pool, not what was sent: "they are in the pool"
     # was said even when those uploads had failed.
-    _chain_upload(search_job, settings, platform, appended=ok_rows)
+    _chain_upload(search_job, settings, platform, appended=ok_rows, session=session)
+
+
+def _session_note(search_job: Job, session: dict) -> None:
+    left, sess = session_left(session["key"])
+    if not sess:
+        return
+    total = len(sess.get("phrases", []))
+    ends = datetime.fromtimestamp(float(sess.get("started", 0)) + SESSION_HOURS * 3600)
+    search_job.write(
+        f"[*] 24-hour session: {total - len(left)} of {total} phrase(s) done. Press Start "
+        f"again before {ends.strftime('%Y-%m-%d %H:%M')} to search the {len(left)} left; when the "
+        "last one finishes, everything this session found is merged and uploaded "
+        "in the chosen upload mode.")
 
 
 def _chain_upload(search_job: Job, settings: dict, platform: str = "",
-                  appended: int = 0) -> None:
+                  appended: int = 0, session: dict | None = None) -> None:
     """Upload what one search found, once it has finished and only if it worked.
 
     A failed scrape has nothing to upload and a stopped one has half a file;
@@ -2941,6 +3267,8 @@ def _chain_upload(search_job: Job, settings: dict, platform: str = "",
         csv = written_file(search_job)
         rows = csv_rows(csv)
         search_job.write(f"[*] not uploading: the search {search_job.status}")
+        if session:
+            _session_note(search_job, session)
         if appended > 0:
             search_job.write(
                 f"[*] {appended:,} link(s) found before it stopped were already uploaded "
@@ -2958,6 +3286,47 @@ def _chain_upload(search_job: Job, settings: dict, platform: str = "",
                 "mode would remove the links the keywords it never reached "
                 "would have carried.")
         return
+    if session:
+        left, sess = session_left(session["key"])
+        if sess is not None:
+            if left:
+                search_job.write(f"[*] {len(left)} phrase(s) of this session are still not searched: "
+                                 + ", ".join(repr(p) for p in left[:8]))
+                _session_note(search_job, session)
+                return
+            files = [f for f in sess.get("files", []) if f and Path(f).exists()]
+            # The run that just finished, even if its "Saving to" line was missed.
+            own = written_file(search_job)
+            if own and own not in files and Path(own).exists():
+                files.append(own)
+            if len(files) > 1 or sess.get("runs", 1) > 1:
+                stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+                dest = (SCRAPER_DIR / "results" / "_session" /
+                        f"{platform}_{sess.get('genre', '')}_session_{stamp}.csv")
+                rows = merge_session_csvs(files, dest)
+                search_job.write(
+                    f"[*] 24-hour session complete ({sess.get('runs', 1)} run(s), "
+                    f"{len(sess.get('phrases', []))} phrase(s)): merged {len(files)} file(s) "
+                    f"into {rows:,} unique link(s): {dest}")
+                csv = str(dest)
+            else:
+                csv = own
+            _session_update(session["key"],
+                            lambda x: x.update(completed_at=time.time(), merged=csv))
+            if not settings.get("upload_after"):
+                search_job.write("[*] not uploading: automatic upload is off")
+                return
+            if not csv:
+                search_job.write("[!] not uploading: the session wrote no file")
+                return
+            title, cmd, cwd = build_upload({
+                "csv": csv, "platform": platform,
+                "upload_mode": settings.get("upload_mode", "replace"),
+                "genre": settings.get("genre", ""),
+            })
+            search_job.write(f"[*] uploading the whole session — {csv}")
+            RUNNER.start("upload", title, cmd, cwd)
+            return
     csv = written_file(search_job)
     if not csv:
         # Without a filename there is no safe upload to run: see written_file.

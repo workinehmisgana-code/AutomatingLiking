@@ -1,9 +1,11 @@
 {
   "search": {
     "platforms": [
-      "tiktok"
+      "tiktok",
+      "youtube",
+      "instagram"
     ],
-    "genre": "link-in-bio",
+    "genre": "humanizer",
     "run_genres": [
       "humanizer",
       "website",
@@ -28,7 +30,8 @@
     "upload_mode": "replace",
     "browser_profiles": "browser_profile",
     "use_liker_profiles": true,
-    "youtube_no_login": true
+    "youtube_no_login": true,
+    "resume_24h": true
   },
   "assist": {
     "profiles": "",

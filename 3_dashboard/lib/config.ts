@@ -1623,6 +1623,10 @@ export const LLM_MODELS = [
   'gemini-3.1-flash-lite',
   'openai/gpt-oss-120b',
   'qwen/qwen3.8-27b',
+  // LAST, so it is never anyone's automatic fallback before the free and
+  // cheap models are: a Gemini or Groq failure reaches it only once every one
+  // of those has failed too. Choose it in the picker to make it first.
+  'claude-sonnet-5-5',
 ] as const
 export type LlmModel = (typeof LLM_MODELS)[number]
 export const DEFAULT_LLM_MODEL: LlmModel = 'gemini-3.5-flash-lite'
@@ -1639,10 +1643,12 @@ export function isLlmModel(v: unknown): v is LlmModel {
  * say it. Groq is the fallback reading so an id that is neither ends up on the
  * provider this app had before Gemini existed, rather than nowhere.
  */
-export type LlmProvider = 'groq' | 'gemini'
+export type LlmProvider = 'groq' | 'gemini' | 'anthropic'
 
 export function llmProvider(model: string): LlmProvider {
-  return model.startsWith('gemini') ? 'gemini' : 'groq'
+  if (model.startsWith('gemini')) return 'gemini'
+  if (model.startsWith('claude')) return 'anthropic'
+  return 'groq'
 }
 
 /** Human labels for the picker. The provider is in the label because the two
@@ -1652,6 +1658,7 @@ export const LLM_MODEL_LABELS: Record<LlmModel, string> = {
   'gemini-3.1-flash-lite': 'Gemini 3.1 Flash-Lite (Google)',
   'openai/gpt-oss-120b': 'GPT-OSS 120B (Groq)',
   'qwen/qwen3.8-27b': 'Qwen3.8 27B (Groq)',
+  'claude-sonnet-5-5': 'Claude Sonnet 5.5 (Anthropic)',
 }
 
 export const GROQ_BASE_URL = 'https://api.groq.com/openai/v1'

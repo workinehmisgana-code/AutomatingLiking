@@ -143,10 +143,12 @@ BLOCKED_RESOURCES = {"media", "image", "font"}
 # context, and with it every video re-downloads the whole JavaScript bundle.
 # Images go by extension and by TikTok's image-transform marker (tplv-), which
 # every avatar and cover URL carries whatever its extension.
-BLOCKED_URL_PATTERNS = [
+VIDEO_URL_PATTERNS = [
     # the video stream (see VIDEO_URL_BITS)
     "*mime_type=video_mp4*", "*/video/tos/*", "*/obj/tos-*", "*.mp4*", "*.webm*",
     "*v16-webapp*", "*v19-webapp*", "*/aweme/v1/play/*",
+]
+BLOCKED_URL_PATTERNS = VIDEO_URL_PATTERNS + [
     # images
     "*.jpg*", "*.jpeg*", "*.png*", "*.webp*", "*.gif*", "*.avif*", "*.heic*", "*tplv-*",
     # fonts
@@ -647,6 +649,118 @@ def why_stuck(page, waited: float = 0.0) -> str:
     return ", ".join(bits)
 
 
+# TIKTOK REFUSES THE ACCOUNT. Some accounts get "Access to www.tiktok.com was
+# denied ... HTTP ERROR 403" on EVERY video page, while their profile page and
+# For You load fine and another account on the same machine and network opens
+# the same video. Measured on profile-g (@kinprose6), 2026-12-15: 403 with media
+# blocked and with nothing blocked. It is the account, not the page, so waiting
+# 30s and reloading per video only spends a minute a link writing fail:load.
+DENIED_LIMIT = 3          # videos refused in a row before the account is closed
+_denied_streak = 0
+LAST_DENIED = False
+DENIED_OUT = False
+
+ACCESS_DENIED_JS = """() => {
+    const t = document.body ? (document.body.innerText || '') : ''
+    return location.href.startsWith('chrome-error://')
+        && /access to .*tiktok\\.com was denied|HTTP ERROR 403/i.test(t)
+}"""
+
+
+def access_denied(page) -> bool:
+    """Is this TikTok's 403 "Access denied" page instead of the video?"""
+    try:
+        return bool(page.evaluate(ACCESS_DENIED_JS))
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def note_denied(profile: str, url: str, final: bool = False) -> bool:
+    """Count a refused video page. True once the account should be closed.
+    `final`: close it now (the only video page the run would stand on)."""
+    global _denied_streak, DENIED_OUT, DROPPED_OUT
+    _denied_streak = max(_denied_streak + 1, DENIED_LIMIT if final else 0)
+    print(f"     TikTok refused this video page to the account (HTTP 403 Access denied)", flush=True)
+    if _denied_streak < DENIED_LIMIT or DENIED_OUT:
+        return DENIED_OUT
+    DENIED_OUT = True
+    DROPPED_OUT = True
+    print(
+        f"\n  {_denied_streak} video pages in a row refused to profile '{profile}' with\n"
+        "  \"Access to www.tiktok.com was denied (HTTP ERROR 403)\". Other accounts on this\n"
+        "  machine open the same videos, so TikTok is blocking THIS account's video pages.\n"
+        "  Closing it so it can rest; a rested one takes over. Check it by hand:\n"
+        f"    python open_profile.py --profile {profile}\n"
+        "[relay-dropped]",
+        flush=True,
+    )
+    return True
+
+
+# TIKTOK'S NEW VIDEO PAGE (the "anchoring"/"cinema" player, rolled out to some
+# accounts first: seen on profile-g, 2026-12-15, then on profile-a too). Its like,
+# comment and share buttons are drawn only once the player has started. With the
+# video stream blocked the player fails ("We're having trouble playing this
+# video. Please refresh and try again.") and the comment icon never appears — so
+# every video was "page did not render" while photo posts liked fine.
+#
+# Measured on profile-g: video blocked, no icon after 30s; video allowed, icon in
+# 2-9s; an empty fake video, icon only after ~17s. So when this player is seen,
+# the video is let through until the buttons are up, then blocked again and
+# paused, which stops the rest of the stream (~0.7 MB a video instead of all of
+# it). Pages with the old player keep the video blocked as before.
+NEEDS_VIDEO = False
+NEW_PLAYER_JS = """() => Boolean(document.querySelector(
+    '[data-e2e="anchoring-player-column"], [data-e2e="video-detail-anchoring-panel"]'))"""
+PAUSE_VIDEOS_JS = """() => { for (const v of document.querySelectorAll('video')) {
+    try { v.muted = true; v.pause() } catch (e) {} } }"""
+
+
+def _set_video_blocked(page, blocked: bool) -> bool:
+    """Block or allow the video stream on this page (CDP blocking only)."""
+    sessions = getattr(page.context, "_liker_cdp", None)
+    cdp = sessions.get(page) if sessions else None
+    if not cdp:
+        return False
+    urls = BLOCKED_URL_PATTERNS if blocked else [
+        u for u in BLOCKED_URL_PATTERNS if u not in VIDEO_URL_PATTERNS]
+    try:
+        cdp.send("Network.setBlockedURLs", {"urls": urls})
+        return True
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _wait_for_icon(page, url: str, timeout_ms: int, started: float) -> bool:
+    """Wait for the comment icon, letting the video through if the new player
+    turns out to need it (see NEEDS_VIDEO)."""
+    global NEEDS_VIDEO
+    deadline = time.time() + timeout_ms / 1000
+    while time.time() < deadline:
+        try:
+            page.wait_for_selector('[data-e2e="comment-icon"]', timeout=1500)
+            return True
+        except Exception:  # noqa: BLE001
+            pass
+        if NEEDS_VIDEO or time.time() - started < 3:
+            continue
+        try:
+            new_player = bool(page.evaluate(NEW_PLAYER_JS))
+        except Exception:  # noqa: BLE001
+            new_player = False
+        if new_player and _set_video_blocked(page, False):
+            NEEDS_VIDEO = True
+            print("     TikTok's new video player: it shows the like/comment buttons only once the "
+                  "video plays — letting the video load until they are up (then it is stopped)",
+                  flush=True)
+            try:
+                page.goto(url, wait_until="domcontentloaded")
+            except Exception:  # noqa: BLE001
+                pass
+            deadline = max(deadline, time.time() + 20)
+    return False
+
+
 def open_video(page, url: str, timeout_ms: int = 30000) -> bool:
     """Load a video and wait until it has really rendered.
 
@@ -656,26 +770,44 @@ def open_video(page, url: str, timeout_ms: int = 30000) -> bool:
     page" for what was only slowness. One reload before giving up, because a
     first load that stalls often succeeds second time.
     """
+    global LAST_DENIED, _denied_streak
+    LAST_DENIED = False
     started = time.time()
     for attempt in range(2):
+        if NEEDS_VIDEO:
+            _set_video_blocked(page, False)
         try:
             page.goto(url, wait_until="domcontentloaded")
             dbg(f"document in {time.time() - started:.1f}s (try {attempt + 1})")
         except Exception as e:  # noqa: BLE001 - a timeout here is still worth waiting out
             dbg(f"goto raised after {time.time() - started:.1f}s: "
                 f"{str(e).splitlines()[0][:80]}")
-        try:
-            page.wait_for_selector('[data-e2e="comment-icon"]', timeout=timeout_ms)
+            # A 403 page is final: no icon is coming, and the reload gets the
+            # same answer. Said at once instead of after a minute of waiting.
+            if access_denied(page):
+                if attempt == 0:
+                    page.wait_for_timeout(2000)
+                    continue
+                LAST_DENIED = True
+                return False
+        if _wait_for_icon(page, url, timeout_ms, started):
+            if NEEDS_VIDEO:
+                # The buttons are up: stop the stream for the rest of the page.
+                _set_video_blocked(page, True)
+                try:
+                    page.evaluate(PAUSE_VIDEOS_JS)
+                except Exception:  # noqa: BLE001
+                    pass
             # A breath after it appears: the icon renders slightly before its
             # click handler is attached.
             page.wait_for_timeout(400)
             dbg(f"rendered in {time.time() - started:.1f}s")
+            _denied_streak = 0
             return True
-        except Exception:  # noqa: BLE001
-            dbg(f"no comment icon after {time.time() - started:.1f}s"
-                + (" — reloading once" if attempt == 0 else ""))
-            if attempt == 0:
-                page.wait_for_timeout(2000)
+        dbg(f"no comment icon after {time.time() - started:.1f}s"
+            + (" — reloading once" if attempt == 0 else ""))
+        if attempt == 0:
+            page.wait_for_timeout(2000)
     return False
 
 
@@ -1049,6 +1181,8 @@ def hard_reload(page, url: str, timeout_ms: int = 30000) -> bool:
     fallback for when the CDP session cannot be opened.
     """
     done = False
+    if NEEDS_VIDEO:
+        _set_video_blocked(page, False)
     try:
         cdp = getattr(page, "_liker_cdp", None)
         if cdp is None:
@@ -1065,6 +1199,12 @@ def hard_reload(page, url: str, timeout_ms: int = 30000) -> bool:
     if done:
         try:
             page.wait_for_selector('[data-e2e="comment-icon"]', timeout=timeout_ms)
+            if NEEDS_VIDEO:
+                _set_video_blocked(page, True)
+                try:
+                    page.evaluate(PAUSE_VIDEOS_JS)
+                except Exception:  # noqa: BLE001
+                    pass
             page.wait_for_timeout(400)
             return True
         except Exception:  # noqa: BLE001
@@ -3660,6 +3800,11 @@ def main() -> int:
                 # video page the same request applies, including for comments on
                 # OTHER videos. One load, then never navigate again.
                 if not open_video(page, targets_videos[0][0]):
+                    if LAST_DENIED:
+                        note_denied(args.profile, targets_videos[0][0], final=True)
+                        ctx.close()
+                        f.close()
+                        return DROPPED_EXIT
                     print("could not load a video page to work from")
                     ctx.close()
                     f.close()
@@ -3905,6 +4050,13 @@ def main() -> int:
                             + (f", {held} left to other accounts" if held else "")
                         )
                         if not open_video(page, url):
+                            if LAST_DENIED:
+                                # Refused, not slow: nothing recorded, so the
+                                # comments stay open for an account TikTok serves.
+                                if note_denied(args.profile, url):
+                                    break
+                                time.sleep(random.uniform(lo, hi))
+                                continue
                             # The page never rendered. That is not the same as the
                             # comments being unopenable, and it must not count
                             # towards the three-strikes stop.

@@ -344,7 +344,11 @@
           <label class="c" title="Each time one keyword finishes, upload what has been found so far — always in APPEND mode, so a half-finished search cannot remove links. The full upload in the mode below still runs at the end.">
             <input type="checkbox" id="s_upload_each_keyword">
             …and after every keyword (append mode)</label>
+          <label class="c" title="Started again within 24 hours of a search session's first run, the search carries on from where it stopped: only the phrases not finished yet are searched. When the last one is done, everything the session found is merged and uploaded in the mode below, replacing the dashboard's links with the whole 24-hour set.">
+            <input type="checkbox" id="s_resume_24h">
+            Resume within 24 hours — search only the leftover phrases, then upload the merged set</label>
         </div>
+        <div id="searchSessions" class="sub" style="margin-top:8px"></div>
         <div class="grid" style="margin-top:12px">
           <label class="f"><span>Upload mode</span>
             <select id="s_upload_mode">
@@ -886,7 +890,7 @@ const FIELDS = {
             upload_after:'s_upload_after', upload_each_keyword:'s_upload_each_keyword',
             upload_mode:'s_upload_mode',
             browser_profiles:'s_browser_profiles', use_liker_profiles:'s_use_liker_profiles',
-            youtube_no_login:'s_youtube_no_login' },
+            youtube_no_login:'s_youtube_no_login', resume_24h:'s_resume_24h' },
   assist: { profiles:'a_profiles', genre:'a_genre', count:'a_count', check_minutes:'a_check_minutes',
             emoji:'a_emoji', split:'a_split', in_sentence:'a_in_sentence', quote:'a_quote' },
   harvest:{ limit:'h_limit', accounts:'h_accounts', genre:'h_genre',
@@ -1784,6 +1788,35 @@ async function refresh() {
   }
   renderHealth();
   renderJobs();
+  renderSearchSessions(s.search_sessions || []);
+}
+
+// The open 24-hour search sessions, under the search form.
+let SESS_SIG = '';
+function renderSearchSessions(list) {
+  const box = $('searchSessions');
+  if (!box) return;
+  const sig = JSON.stringify(list);
+  if (sig === SESS_SIG) return;
+  SESS_SIG = sig;
+  if (!list.length) { box.innerHTML = ''; return; }
+  const esc = (t) => String(t).replace(/[&<>"]/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+  box.innerHTML = '<b>Open sessions</b> (the next Start carries on with these):<br>' + list.map((x) =>
+    `${esc(x.genre)} · ${esc(x.platform)}${x.content ? ' ' + esc(x.content) : ''}: ` +
+    `${x.done}/${x.total} phrases done, ${x.runs} run(s), ${x.hours_left} h left ` +
+    `<a href="#" data-key="${esc(x.key)}" class="forgetSess">start over</a>`).join('<br>') +
+    (list.length > 1 ? ' · <a href="#" data-key="" class="forgetSess">start all over</a>' : '');
+  for (const a of box.querySelectorAll('.forgetSess')) {
+    a.onclick = async (e) => {
+      e.preventDefault();
+      const key = a.dataset.key;
+      if (!confirm(key ? 'Forget this session? The next Start searches every phrase again.'
+                       : 'Forget every open session?')) return;
+      await api('/api/search-sessions/forget', { key });
+      SESS_SIG = '';
+      refresh();
+    };
+  }
 }
 
 refresh();
