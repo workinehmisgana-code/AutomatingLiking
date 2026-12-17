@@ -715,6 +715,57 @@ NEW_PLAYER_JS = """() => Boolean(document.querySelector(
 PAUSE_VIDEOS_JS = """() => { for (const v of document.querySelectorAll('video')) {
     try { v.muted = true; v.pause() } catch (e) {} } }"""
 
+# ONLY THE START OF THE VIDEO. The video arrives as ONE long fetch, started
+# before the buttons appear, and re-blocking the URL only stops NEW requests: the
+# one in flight streamed the whole file (measured 2026-12-17 on profile-g: 3-4 MB
+# per video). So each video request is asked for VIDEO_RANGE_BYTES at most (an
+# HTTP Range header, added through CDP Fetch): the player gets enough to start
+# and draw its buttons, and the page costs ~0.8 MB. window.stop() would cut the
+# stream too, but it also broke the comment panel on 2 videos out of 3.
+VIDEO_RANGE_BYTES = 150_000
+
+
+def _ranged(value: str) -> str:
+    """The Range header to send: the asked-for start, at most VIDEO_RANGE_BYTES."""
+    start, end = 0, None
+    m = re.match(r"\s*bytes=(\d*)-(\d*)", value or "")
+    if m:
+        start = int(m.group(1) or 0)
+        end = int(m.group(2)) if m.group(2) else None
+    last = start + VIDEO_RANGE_BYTES - 1
+    if end is not None:
+        last = min(last, end)
+    return f"bytes={start}-{last}"
+
+
+def _limit_video_requests(ctx, page) -> None:
+    """Cap every video request on this page to its first VIDEO_RANGE_BYTES."""
+    sessions = getattr(ctx, "_liker_cdp", None) or {}
+    cdp = sessions.get(page)
+    if cdp is None or getattr(cdp, "_liker_ranged", False):
+        return
+
+    def _paused(ev):
+        try:
+            hdrs = ev["request"].get("headers", {}) or {}
+            old = next((v for k, v in hdrs.items() if k.lower() == "range"), "")
+            h = [{"name": k, "value": v} for k, v in hdrs.items() if k.lower() != "range"]
+            h.append({"name": "Range", "value": _ranged(old)})
+            cdp.send("Fetch.continueRequest", {"requestId": ev["requestId"], "headers": h})
+        except Exception:  # noqa: BLE001 - let it through rather than hang it
+            try:
+                cdp.send("Fetch.continueRequest", {"requestId": ev["requestId"]})
+            except Exception:  # noqa: BLE001
+                pass
+
+    try:
+        cdp.on("Fetch.requestPaused", _paused)
+        cdp.send("Fetch.enable", {"patterns": [{"urlPattern": u, "requestStage": "Request"}
+                                               for u in VIDEO_URL_PATTERNS]})
+        cdp._liker_ranged = True
+    except Exception:  # noqa: BLE001
+        pass
+
 
 def _set_video_blocked(page, blocked: bool) -> bool:
     """Block or allow the video stream on this page (CDP blocking only)."""
@@ -724,6 +775,8 @@ def _set_video_blocked(page, blocked: bool) -> bool:
         return False
     urls = BLOCKED_URL_PATTERNS if blocked else [
         u for u in BLOCKED_URL_PATTERNS if u not in VIDEO_URL_PATTERNS]
+    if not blocked:
+        _limit_video_requests(page.context, page)
     try:
         cdp.send("Network.setBlockedURLs", {"urls": urls})
         return True

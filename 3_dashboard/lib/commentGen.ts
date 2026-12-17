@@ -22,7 +22,7 @@ import { llmChat, llmTakesBigBatches } from './llm'
 import { buildAudiencePrompt, fillEditedPrompt } from './prompts'
 import { COMMENTS } from './comments'
 import { audiencesForProduct } from './config'
-import { copyForProduct, SHARED_JARGON, rewriteUser } from './prompts'
+import { copyForProduct, SHARED_JARGON, rewriteUser, shapesFor } from './prompts'
 import {
   getProductCommentSettings,
   addCategoryVoice,
@@ -632,7 +632,10 @@ async function callWithSystem(
 ): Promise<string[]> {
   const targets = targetLengths(base.length, band)
 
-  const items = base.map((text, i) => ({ text, words: targets[i] }))
+  // A build per line as well as a length, so one voice is not one sentence
+  // repeated (prompts.ts COMMENT_SHAPES).
+  const shapes = shapesFor(style.voice, base.length)
+  const items = base.map((text, i) => ({ text, words: targets[i], ...(shapes[i] ? { shape: shapes[i] } : {}) }))
   const user = rewriteUser(items)
 
   // llmChat tries each model in LLM_MODELS, falling back on a quota/429 error.

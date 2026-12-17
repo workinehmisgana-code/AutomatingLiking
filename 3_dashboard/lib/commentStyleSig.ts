@@ -61,6 +61,72 @@ export function styleKey(text: string, product: string, ignore: readonly (keyof 
   return parts.length ? parts.join('+') : 'plain'
 }
 
+// ── HOW ALIKE TWO COMMENTS READ ─────────────────────────────────────────────
+//
+// The four features above are coarse: with the link deciding the name's form,
+// only "emoji" and "question" are left to rotate, so a bank written in one voice
+// is ONE style and the spread above had nothing to spread. Served for one video
+// in a day, measured: "i'd recommend a purifytext, it passes on my end",
+// "switching to a purifytext was key, everything passes now", "my best tip is a
+// purifytext, clears everything fast" — and elsewhere the very same sentence
+// twice. Same point, same build.
+//
+// So inside the winning style the choice is narrowed again, to the candidates
+// LEAST LIKE what is already on the link: not the same text, not the same
+// opening, not the same words, not the same length.
+const STOP = new Set((
+  'a an the and or but so if then than that this these those it its is are was were be been am ' +
+  'i me my mine we our you your he she they them their to of in on at for with from by as up out ' +
+  'do does did done have has had just really very so too not no yes now ever never always every ' +
+  'all any some one can could would will get got im ive id'
+).split(' '))
+
+function words(text: string, product: string): string[] {
+  const name = new Set(productMatchWords(product).toLowerCase().split(' '))
+  name.add(productMatchWords(product).toLowerCase().replace(/\s+/g, ''))
+  return fold(String(text ?? ''))
+    .toLowerCase()
+    .replace(/[^a-z0-9\s]/g, ' ')
+    .split(/\s+/)
+    .filter((w) => w && !name.has(w))
+}
+
+/** A word's stem, roughly: passes / passed / passing are one word. */
+function stem(w: string): string {
+  return w.length > 4 ? w.replace(/(ing|ed|es|s)$/, '') : w
+}
+
+/** 0 (nothing in common) … 1 (the same comment). */
+export function alikeness(a: string, b: string, product: string): number {
+  const wa = words(a, product)
+  const wb = words(b, product)
+  if (wa.length === 0 || wb.length === 0) return 0
+  if (wa.join(' ') === wb.join(' ')) return 1
+  const ca = new Set(wa.filter((w) => !STOP.has(w)).map(stem))
+  const cb = new Set(wb.filter((w) => !STOP.has(w)).map(stem))
+  let both = 0
+  ca.forEach((w) => { if (cb.has(w)) both++ })
+  const union = ca.size + cb.size - both
+  const theme = union ? both / union : 0
+  const opener = wa[0] === wb[0] ? (wa[1] !== undefined && wa[1] === wb[1] ? 1 : 0.6) : 0
+  const length = Math.abs(wa.length - wb.length) <= 1 ? 1 : 0
+  return Math.min(0.99, 0.6 * theme + 0.3 * opener + 0.1 * length)
+}
+
+/** How like the link's comments this one is: mostly its closest match, and a
+ *  little of the average, so a point made five times there counts for more. */
+function nearness(text: string, onLink: string[], product: string): number {
+  if (onLink.length === 0) return 0
+  let max = 0
+  let sum = 0
+  for (const o of onLink) {
+    const s = alikeness(text, o, product)
+    if (s > max) max = s
+    sum += s
+  }
+  return max >= 1 ? 1 : 0.8 * max + 0.2 * (sum / onLink.length)
+}
+
 /**
  * Choose among candidate comments so this link gets a style it does not have.
  *
@@ -98,7 +164,18 @@ export function pickForLink<T extends { text: string; weight?: number }>(
     const score: [number, number] = [onLink.get(k) ?? 0, handed.get(k) ?? 0]
     if (!best || score[0] < best[0] || (score[0] === best[0] && score[1] < best[1])) best = score
   }
-  const pool = keyed.filter(({ k }) => (onLink.get(k) ?? 0) === best![0] && (handed.get(k) ?? 0) === best![1])
+  const styled = keyed.filter(({ k }) => (onLink.get(k) ?? 0) === best![0] && (handed.get(k) ?? 0) === best![1])
+  // …and of those, the ones least like what the link already carries (see
+  // alikeness). A band rather than the single lowest, so the draw below still
+  // has the candidates' weights to work with; a comment already on the link
+  // word for word is only served when there is nothing else.
+  const there = [...found, ...served]
+  let pool = styled
+  if (there.length > 0 && styled.length > 1) {
+    const scored = styled.map((p) => ({ p, n: nearness(p.c.text, there, product) }))
+    const low = Math.min(...scored.map((s) => s.n))
+    pool = scored.filter((s) => s.n <= low + 0.08 && (s.n < 1 || low >= 1)).map((s) => s.p)
+  }
   const total = pool.reduce((n, { c }) => n + Math.max(0, c.weight ?? 1), 0)
   let r = Math.random() * (total || pool.length)
   let chosen = pool[pool.length - 1]

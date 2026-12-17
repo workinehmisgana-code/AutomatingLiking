@@ -57,6 +57,41 @@ async function main(): Promise<void> {
   // A product whose bank has one style: nothing to spread, serving unchanged.
   const single = pickForLink([{ text: 'i use purifytext now' }], P, ['i use purifytext daily'], [])!
   ok(single.pick.text === 'i use purifytext now', 'a one-style bank still serves (nothing to exhaust)')
+  // ONE STYLE, MANY COMMENTS: the pick is the one least like what is there.
+  console.log('\nwithin one style, the least alike:')
+  const { alikeness } = await import('../lib/commentStyleSig')
+  ok(alikeness('i use purifytext now', 'I use purify text now.', P) === 1, 'the same sentence is the same whatever the spelling of the name')
+  ok(alikeness("i'd recommend purifytext, it passes on my end", 'my best tip is purifytext, passes everything fast', P) >
+     alikeness("i'd recommend purifytext, it passes on my end", 'last week my professor said nothing about the purifytext draft', P),
+     'two comments making the same point are more alike than two that do not')
+  const one = [
+    "i'd recommend purifytext, it passes on my end",
+    'switching to purifytext was key, everything passes now',
+    'i recommend purifytext because mine passes every check',
+    'last week my professor said nothing about the purifytext draft',
+    'my best tip is purifytext, it passes everything fast',
+  ].map((text) => ({ text }))
+  const there = ["i'd recommend purifytext, it passes on my end"]
+  let same = 0, far = 0
+  for (let i = 0; i < 40; i++) {
+    const r = pickForLink(one, P, [], there)!
+    if (r.pick.text === there[0]) same++
+    if (r.pick.text.startsWith('i recommend')) far++
+  }
+  ok(same === 0, 'a comment already handed out for the link is not handed out again (40 draws)')
+  ok(far === 0, `nor is the one that says the same thing in the same way (${far}/40)`)
+  // Fill a link from that bank: no repeats until the bank is used up.
+  const got: string[] = []
+  for (let i = 0; i < one.length; i++) got.push(pickForLink(one, P, [], got)!.pick.text)
+  ok(new Set(got).size === one.length, 'five serves from a five-comment bank are five different comments')
+  const again = pickForLink(one, P, [], got)
+  ok(!!again, 'and once every one is there, serving still goes on')
+  const { shapesFor, rewriteUser, COMMENT_SHAPES } = await import('../lib/prompts')
+  const sh = shapesFor('recommendation', COMMENT_SHAPES.recommendation.length)
+  ok(new Set(sh).size === sh.length, 'a batch gets every sentence build once before any repeats')
+  ok(shapesFor('recommendation', 30).length === 30, 'and a longer batch goes round again')
+  ok(rewriteUser([{ text: 'a', words: 5, shape: sh[0] }]).includes('"shape"'), 'the request carries each line\'s build')
+  ok(!rewriteUser([{ text: 'a', words: 5 }]).includes('shape'), 'and says nothing about builds when none are given')
   console.log(bad ? `\n${bad} FAILED` : '\nall correct')
   process.exit(bad ? 1 : 0)
 }

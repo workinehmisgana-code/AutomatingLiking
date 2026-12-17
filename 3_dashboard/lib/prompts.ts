@@ -50,6 +50,7 @@ import {
   productNote,
   productWords,
   type CommentStyle,
+  type CommentVoice,
   type Genre,
   type LinkCategory,
   type Product,
@@ -1439,10 +1440,90 @@ export const categoriseUser = (items: { title: string; bio: string }[]): string 
     })
     .join('\n')
 
-/** A comment set: the seed comments to rewrite, each with its word target. */
-export const rewriteUser = (items: { text: string; words: number }[]): string =>
+// ── HOW EACH SENTENCE IS BUILT, line by line ────────────────────────────────
+//
+// A batch in one voice came back as one sentence written thirty times: "i'd
+// recommend …, it passes", "switching to … was key, everything passes now", "my
+// best tip is …, clears everything" — four comments served for one video, one
+// build, one point. Asking for variety in general does what asking for "3 to 8
+// words" did to lengths: the model settles on one comfortable build and repeats
+// it. So, as with the word counts, each line is handed its OWN build.
+//
+// Kept to how the sentence is put together, never what the product does, so
+// they hold for every genre. Per voice, because each voice has its own job: a
+// plain fact has no "i" in it, and the questions already carry their shapes.
+export const COMMENT_SHAPES: Record<CommentVoice, readonly string[]> = {
+  recommendation: [
+    'starts with "i" and says what you did',
+    'starts with WHEN it happened — a time or an occasion (last week, the night before, for my first one)',
+    'starts with the thing you made or handed in ("my …", "our …")',
+    'answers the video directly: starts with "this", "that" or "same", then what you use yourself',
+    'starts with one filler word — honestly, ngl, tbh, lowkey, fr — then what happened',
+    'tells the reader to do it, starting with a verb (try, just use, go with), then your own reason',
+    'drops the "i": starts with a past verb (switched to, been using, started on, ended up with)',
+    'is about someone else noticing or asking — a teacher, a friend, a boss, a client, your group',
+    'is a before-and-after: what kept going wrong, then what changed',
+    'opens with a two-word reaction (ok so, wait no, not me) and then the experience',
+    'is one flat statement with no reason given, as if answering "what do you use?"',
+    'puts the result first and the name last',
+  ],
+  informational: [
+    'starts with what gets done, the name coming after',
+    'starts with "it" — as if the name had just been mentioned — then names it later in the sentence',
+    'starts with who or what it is for ("for …")',
+    'starts with "there is" or "there\'s"',
+    'starts with "you can" or "you just"',
+    'starts with "if you" and ends on what it does',
+    'is two short clauses joined by a comma',
+    'is one flat clause, as short as the word count allows',
+  ],
+  question: [
+    'asks them to compare ("have you compared …", "how does this compare …")',
+    'asks them to try it or show it ("when will you try …", "can you test …")',
+    'asks for a video on it',
+    'asks whether theirs does as well ("does it … as well as …?")',
+    'starts with "wait" or "ok but" and then the question',
+    'starts with "would you" or "could you"',
+    'is a very short question, the name near the end',
+  ],
+  curious: [
+    'asks HOW they did something',
+    'asks WHAT changed for them',
+    'asks WHEN or how long ("how long have you …")',
+    'asks whether they ALSO do something ("do you also …")',
+    'starts with "wait" or "ok but" and then the question',
+    'asks what they would do differently now',
+  ],
+}
+
+/** One build per line: every shape used once before any comes round again, in
+ *  a fresh order each time so batches do not line up with one another. */
+export function shapesFor(voice: CommentVoice, count: number): string[] {
+  const all = COMMENT_SHAPES[voice] ?? []
+  if (all.length === 0) return []
+  const out: string[] = []
+  while (out.length < count) {
+    const round = all.slice()
+    for (let i = round.length - 1; i > 0; i--) {
+      const j = Math.floor(Math.random() * (i + 1))
+      ;[round[i], round[j]] = [round[j], round[i]]
+    }
+    out.push(...round)
+  }
+  return out.slice(0, count)
+}
+
+/** A comment set: the seed comments to rewrite, each with its word target and,
+ *  where given, the build its sentence must have (shapesFor). */
+export const rewriteUser = (items: { text: string; words: number; shape?: string }[]): string =>
   `Rewrite these ${items.length} comments. Each item gives the original text and ` +
-  `the exact number of words its rewrite must have:\n${JSON.stringify(items, null, 0)}`
+  `the exact number of words its rewrite must have` +
+  (items.some((i) => i.shape)
+    ? `, and "shape": how THAT rewrite is built. Follow each line's own shape — it is what ` +
+      `makes the batch read as ${items.length} different people. No two rewrites may open ` +
+      `with the same two words, and no two may make the same point in the same way`
+    : '') +
+  `:\n${JSON.stringify(items, null, 0)}`
 
 /**
  * Mimic: one real comment from under the video. `strict` is the second try,
