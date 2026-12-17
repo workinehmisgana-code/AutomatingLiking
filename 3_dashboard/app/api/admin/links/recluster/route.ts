@@ -4,6 +4,7 @@ import { reclusterPool } from '@/lib/recluster'
 import { auth } from '@/lib/auth'
 import { isAdminEmail, type DateWeights, normalizeDateWeights } from '@/lib/config'
 import { getDateWeights, setDateWeights } from '@/lib/db'
+import { getRescoreState } from '@/lib/poolStore'
 
 export const dynamic = 'force-dynamic'
 export const maxDuration = 30
@@ -19,10 +20,14 @@ export const maxDuration = 30
 // percentiles for the links that are.
 // GET — the weights currently in force, so the modal opens on the real values
 // rather than on the compiled defaults.
-export async function GET() {
+// GET ?progress=1 — how far the queued rescore has got, for the progress bar.
+export async function GET(req: NextRequest) {
   const session = await auth.api.getSession({ headers: await headers() })
   if (!isAdminEmail(session?.user?.email)) {
     return NextResponse.json({ error: 'Forbidden' }, { status: 403 })
+  }
+  if (req.nextUrl.searchParams.get('progress')) {
+    return NextResponse.json(await getRescoreState())
   }
   return NextResponse.json({ weights: await getDateWeights() })
 }

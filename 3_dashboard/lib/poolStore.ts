@@ -188,8 +188,12 @@ export async function upsertPoolRows(rows: PoolRow[], opts: { moveToEnd?: boolea
   return keys.length
 }
 
-/** Merge fields into stored rows: key → the fields to set. */
-export async function patchPoolRows(patches: Map<string, Record<string, unknown>>): Promise<number> {
+/** Merge fields into stored rows: key → the fields to set. `onBatch` hears how
+ *  many have been written so far, after each batch. */
+export async function patchPoolRows(
+  patches: Map<string, Record<string, unknown>>,
+  onBatch?: (done: number, total: number) => void | Promise<void>
+): Promise<number> {
   await ensurePoolTable()
   const keys = Array.from(patches.keys())
   let n = 0
@@ -203,6 +207,7 @@ export async function patchPoolRows(patches: Map<string, Record<string, unknown>
       [ks, ps]
     )
     n += res.rowCount ?? 0
+    if (onBatch) await onBatch(Math.min(i + ks.length, keys.length), keys.length)
   }
   return n
 }
@@ -252,6 +257,65 @@ async function bump(key: string): Promise<number> {
 async function num(key: string): Promise<number> {
   const n = Number(await getAppState(key).catch(() => null))
   return Number.isFinite(n) ? n : 0
+}
+
+// ── HOW FAR A RESCORE HAS GOT ────────────────────────────────────────────────
+//
+// The Recluster button only QUEUES a rescore; the work happens in the
+// every-minute job, in another request. So the job writes where it is to
+// app_kv as it goes, and the page reads that to draw its progress bar
+// (GET /api/admin/links/recluster?progress=1).
+//
+// `ver` is the pool_rescore_ver this run is working off: the page is told the
+// ver its own press made, and its rescore is finished when a run with that ver
+// (or a later one) says 'done'.
+
+const PROGRESS = 'pool_rescore_progress'
+
+export type RescoreStage = 'queued' | 'reading' | 'scoring' | 'saving' | 'publishing' | 'done' | 'failed'
+
+export interface RescoreProgress {
+  ver: number
+  stage: RescoreStage
+  /** 0–100 over the whole job. */
+  pct: number
+  label: string
+  /** ms since epoch of this note. */
+  at: number
+  /** Filled in at the end. */
+  result?: { scored: number; skippedBlocked: number; total: number; changed: number }
+}
+
+async function noteProgress(p: Omit<RescoreProgress, 'at'>): Promise<void> {
+  await setAppState(PROGRESS, JSON.stringify({ ...p, pct: Math.max(0, Math.min(100, Math.round(p.pct))), at: Date.now() }))
+    .catch(() => {})
+}
+
+/** Where the rescore is, and the counters that say whether one is owed. */
+export async function getRescoreState(): Promise<{
+  wanted: number
+  scored: number
+  progress: RescoreProgress | null
+}> {
+  const [wanted, scored, raw] = await Promise.all([num(RESCORE), num(RESCORED), getAppState(PROGRESS).catch(() => null)])
+  let progress: RescoreProgress | null = null
+  try {
+    const p = raw ? JSON.parse(raw) : null
+    if (p && typeof p === 'object' && typeof p.stage === 'string') progress = p as RescoreProgress
+  } catch { /* an unreadable note is no note */ }
+  return { wanted, scored, progress }
+}
+
+/** Queue a rescore and say which one it is (its pool_rescore_ver). */
+export async function queueRescore(): Promise<number> {
+  await markPoolChanged({ rescore: true })
+  const ver = await num(RESCORE)
+  // Only when nothing is running: a note from a run in flight is worth more
+  // than "queued", and that run's end is not this press's end anyway.
+  const { progress } = await getRescoreState()
+  const running = progress && !['done', 'failed', 'queued'].includes(progress.stage) && Date.now() - progress.at < 6 * 60_000
+  if (!running) await noteProgress({ ver, stage: 'queued', pct: 2, label: 'Queued — starting…' })
+  return ver
 }
 
 /** The pool changed: publish it soon. `rescore` when the scores moved too. */
@@ -386,7 +450,12 @@ export interface RescoreResult {
  * first, blocked links left out of the population and untouched. Only the rows
  * whose numbers moved are written.
  */
-export async function rescorePool(explicit?: DateWeights): Promise<RescoreResult> {
+export async function rescorePool(
+  explicit?: DateWeights,
+  /** Told each stage as it starts (pct is 0–100 of the RESCORE alone). */
+  say: (stage: RescoreStage, pct: number, label: string) => void | Promise<void> = () => {}
+): Promise<RescoreResult> {
+  await say('reading', 0, 'Reading every link…')
   // The caller has made sure the pool is live (ensurePoolReady).
   const { getBlockedPoolUrls, getDateWeights, getLinkStats } = await import('./db')
   const { overlayStats } = await import('./linkStats')
@@ -407,10 +476,12 @@ export async function rescorePool(explicit?: DateWeights): Promise<RescoreResult
   const before = videos.map((v) => SCORE_FIELDS.map((f) => (v[f] === null ? undefined : v[f])))
   for (const v of videos) for (const f of SCORE_FIELDS) if (v[f] === null) delete v[f]
 
+  await say('reading', 25, `Read ${videos.length.toLocaleString()} links — reading their like counts…`)
   const stats = await getLinkStats().catch(() => ({}) as Awaited<ReturnType<typeof getLinkStats>>)
   overlayStats(videos, stats)
   const blocked = new Set(await getBlockedPoolUrls().catch(() => [] as string[]))
   const active = videos.filter((v) => !blocked.has(String(v.url ?? '')))
+  await say('scoring', 40, `Scoring ${active.length.toLocaleString()} links…`)
   const scored = computeDateScores(active as Parameters<typeof computeDateScores>[0], weights, (u) => stats[u]?.isPhoto)
 
   const patches = new Map<string, Record<string, unknown>>()
@@ -422,7 +493,10 @@ export async function rescorePool(explicit?: DateWeights): Promise<RescoreResult
     })
     if (patch) patches.set(rows[i].url_key, patch)
   }
-  const changed = await patchPoolRows(patches)
+  await say('saving', 50, `Saving ${patches.size.toLocaleString()} changed score(s)…`)
+  const changed = await patchPoolRows(patches, (done, total) =>
+    say('saving', 50 + (50 * done) / Math.max(1, total),
+      `Saving changed scores: ${done.toLocaleString()} of ${total.toLocaleString()}`))
   if (changed > 0) await markPoolChanged()
   return { weights, scored, skippedBlocked: videos.length - active.length, total: videos.length, changed }
 }
@@ -430,7 +504,10 @@ export async function rescorePool(explicit?: DateWeights): Promise<RescoreResult
 // ── Publishing videos.json ───────────────────────────────────────────────────
 
 /** Write the whole table to videos.json (or `path`), in pool order. */
-export async function writePoolSnapshot(path = 'videos.json'): Promise<{ rows: number; bytes: number; url: string }> {
+export async function writePoolSnapshot(
+  path = 'videos.json',
+  onRows?: (rows: number) => void | Promise<void>
+): Promise<{ rows: number; bytes: number; url: string }> {
   await ensurePoolTable()
   const parts: Buffer[] = [Buffer.from('[')]
   let after = -1
@@ -448,6 +525,7 @@ export async function writePoolSnapshot(path = 'videos.json'): Promise<{ rows: n
     }
     parts.push(Buffer.from(s))
     after = Number(rows[rows.length - 1].pos)
+    if (onRows) await onRows(n)
   }
   parts.push(Buffer.from(']'))
   const body = Buffer.concat(parts)
@@ -482,18 +560,51 @@ export async function publishPoolIfChanged(): Promise<PublishTick> {
   if (!(await takeLease(5 * 60_000))) return { ran: false, reason: 'busy' }
   try {
     let rescored: RescoreResult | undefined
-    if (wantScore > scoredVer) {
-      rescored = await rescorePool()
-      await setAppState(RESCORED, String(wantScore))
-      // A slow rescore leaves the write to the next minute rather than racing
-      // the function's time limit; the counter still says it is owed.
-      if (Date.now() - t0 > 150_000) return { ran: true, rescored, ms: Date.now() - t0 }
+    // THE PROGRESS BAR: the rescore is the first 70% of it and writing
+    // videos.json the rest. Only a run that rescores reports — a plain publish
+    // is not what the Recluster button is waiting for.
+    const report = wantScore > scoredVer
+    const result = () => rescored && {
+      scored: rescored.scored, skippedBlocked: rescored.skippedBlocked,
+      total: rescored.total, changed: rescored.changed,
     }
-    const target = await num(VER)
-    const snap = await writePoolSnapshot()
-    await setAppState(PUBLISHED, String(target))
-    invalidatePoolFile()
-    return { ran: true, rescored, published: { rows: snap.rows, bytes: snap.bytes }, ms: Date.now() - t0 }
+    try {
+      if (report) {
+        rescored = await rescorePool(undefined, (stage, pct, label) =>
+          noteProgress({ ver: wantScore, stage, pct: 5 + pct * 0.65, label }))
+        await setAppState(RESCORED, String(wantScore))
+        // A slow rescore leaves the write to the next minute rather than racing
+        // the function's time limit; the counter still says it is owed.
+        if (Date.now() - t0 > 150_000) {
+          await noteProgress({
+            ver: wantScore, stage: 'done', pct: 100, result: result(),
+            label: 'Scores saved. The served list is rewritten at the next minute.',
+          })
+          return { ran: true, rescored, ms: Date.now() - t0 }
+        }
+      }
+      const target = await num(VER)
+      const rowsTotal = rescored?.total ?? 0
+      if (report) await noteProgress({ ver: wantScore, stage: 'publishing', pct: 70, label: 'Writing the served list…' })
+      const snap = await writePoolSnapshot('videos.json', report
+        ? (n) => noteProgress({
+            ver: wantScore, stage: 'publishing', pct: 70 + (25 * n) / Math.max(1, rowsTotal),
+            label: `Writing the served list: ${n.toLocaleString()} of ${rowsTotal.toLocaleString()} links`,
+          })
+        : undefined)
+      await setAppState(PUBLISHED, String(target))
+      invalidatePoolFile()
+      if (report) await noteProgress({ ver: wantScore, stage: 'done', pct: 100, label: 'Done.', result: result() })
+      return { ran: true, rescored, published: { rows: snap.rows, bytes: snap.bytes }, ms: Date.now() - t0 }
+    } catch (e) {
+      if (report) {
+        await noteProgress({
+          ver: wantScore, stage: 'failed', pct: 0,
+          label: `Failed: ${String(e).slice(0, 160)} — it is tried again at the next minute.`,
+        })
+      }
+      throw e
+    }
   } finally {
     await dropLease()
   }

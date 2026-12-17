@@ -5,6 +5,7 @@ import ScrollX from '@/components/ScrollX'
 import { clampShare } from '@/lib/clusterMix'
 import ScanHistory from '@/components/ScanHistory'
 import CommentFrequency from '@/components/CommentFrequency'
+import ServedExtract from '@/components/ServedExtract'
 import Link from 'next/link'
 import { useRouter } from 'next/navigation'
 import {
@@ -402,6 +403,10 @@ export default function AdminLinks({
   const [maxRatio, setMaxRatio] = useState('')
   const [reclustering, setReclustering] = useState(false)
   const [reclusterOpen, setReclusterOpen] = useState(false)
+  // The rescore a press queued, and how far it has got (polled).
+  const [reProg, setReProg] = useState<{
+    ver: number; pct: number; label: string; state: 'running' | 'done' | 'failed'; since: number
+  } | null>(null)
   // ── Channels in the rank clusters but not the date ones ───────────────────
   // Only meaningful once the cluster filter narrows it: every ranked link also
   // gets a date cluster, so over the whole pool the answer is always zero. The
@@ -1950,20 +1955,65 @@ export default function AdminLinks({
       })
       const d = await res.json().catch(() => ({}))
       if (!res.ok) { alert(d?.error || 'Recluster failed.'); return }
+      if (d.queued && d.ver) {
+        // THE WORK IS IN ANOTHER REQUEST (the every-minute pool job). Start it
+        // now rather than at the next minute — it answers only when it is
+        // finished, so it is not waited for; the bar below follows it instead.
+        void fetch('/api/cron/pool', { method: 'POST' }).catch(() => {})
+        setReProg({ ver: Number(d.ver), pct: 2, label: 'Queued — starting…', state: 'running', since: Date.now() })
+        return
+      }
       setReclusterOpen(false)
       alert(
-        d.queued
-          ? `Rescore queued for all ${Number(d.total ?? 0).toLocaleString()} link(s) with these weights — ` +
-            `the clusters update within a couple of minutes.`
-          : `Reclustered ${Number(d.scored ?? 0).toLocaleString()} link(s)` +
-            (d.skippedBlocked ? `, left ${Number(d.skippedBlocked).toLocaleString()} blocked link(s) untouched` : '') +
-            '.'
+        `Reclustered ${Number(d.scored ?? 0).toLocaleString()} link(s)` +
+          (d.skippedBlocked ? `, left ${Number(d.skippedBlocked).toLocaleString()} blocked link(s) untouched` : '') +
+          '.'
       )
       loadWindow(winStart)
     } finally {
       setReclustering(false)
     }
   }
+
+  // Follow the queued rescore until the run that carries it says it is done.
+  const reVer = reProg?.state === 'running' ? reProg.ver : 0
+  useEffect(() => {
+    if (!reVer) return
+    let stop = false
+    const tick = async () => {
+      const d = await fetch('/api/admin/links/recluster?progress=1').then((r) => (r.ok ? r.json() : null)).catch(() => null)
+      if (stop || !d) return
+      const p = d.progress as { ver: number; stage: string; pct: number; label: string; at: number;
+        result?: { scored: number; skippedBlocked: number; total: number; changed: number } } | null
+      setReProg((cur) => {
+        if (!cur || cur.ver !== reVer || cur.state !== 'running') return cur
+        // An earlier rescore still running: ours starts when it ends.
+        if (!p || p.ver < reVer) {
+          return { ...cur, pct: Math.max(cur.pct, 3), label: p && p.stage !== 'done' && p.stage !== 'failed'
+            ? 'Waiting for an earlier rescore to finish…' : 'Queued — starting within a minute…' }
+        }
+        if (p.stage === 'failed') return { ...cur, label: p.label, pct: cur.pct }
+        if (p.stage === 'done') {
+          const r = p.result
+          return { ...cur, pct: 100, state: 'done', label: r
+            ? `Done — ${r.scored.toLocaleString()} link(s) rescored, ${r.changed.toLocaleString()} score(s) changed` +
+              (r.skippedBlocked ? `, ${r.skippedBlocked.toLocaleString()} blocked left untouched` : '') + '.'
+            : 'Done.' }
+        }
+        // Never backwards: a retry after a failure starts its count again.
+        return { ...cur, pct: Math.max(cur.pct, p.pct), label: p.label }
+      })
+    }
+    const id = setInterval(tick, 1500)
+    void tick()
+    return () => { stop = true; clearInterval(id) }
+  }, [reVer])
+  // Finished: show the new clusters.
+  const reDone = reProg?.state === 'done'
+  useEffect(() => {
+    if (reDone) loadWindow(winStart)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [reDone])
 
 
   // ── Loading the window ─────────────────────────────────────────────────────
@@ -3010,6 +3060,21 @@ export default function AdminLinks({
               runs over every genre at once. */}
           <span className="text-zinc-500 text-[11px] ml-1">(all genres)</span>
         </button>
+        {/* The rescore in hand, when the weights box has been closed on it. */}
+        {reProg && !reclusterOpen && (
+          <span className="flex items-center gap-2 text-xs text-zinc-400" title={reProg.label}>
+            <span className="w-32 h-2 rounded-full bg-zinc-800 overflow-hidden">
+              <span
+                className={`block h-full transition-all duration-700 ${reProg.state === 'done' ? 'bg-emerald-500' : 'bg-teal-500'}`}
+                style={{ width: `${reProg.pct}%` }}
+              />
+            </span>
+            <span className="tabular-nums">{reProg.state === 'done' ? 'Reclustered ✓' : `${reProg.pct}%`}</span>
+            {reProg.state === 'done' && (
+              <button type="button" onClick={() => setReProg(null)} className="text-zinc-600 hover:text-zinc-300">×</button>
+            )}
+          </span>
+        )}
         {/* HUMANIZER ONLY. The audiences (competitors / ai detector) are
             humanizer audiences; every other genre's links are 'generic' by
             definition, so the button has nothing to do under another genre.
@@ -3054,6 +3119,7 @@ export default function AdminLinks({
             ? '■ Stop scanning'
             : `💬 Extract comments${scanAllowed ? ` (${matched.toLocaleString()} link${matched === 1 ? '' : 's'})` : ''}`}
         </button>
+        <ServedExtract onDone={() => loadWindow(winStart)} />
         <button
           type="button"
           onClick={() => setFreqOpen(true)}
@@ -4579,10 +4645,36 @@ export default function AdminLinks({
               New uploads will use these weights too.
             </div>
 
+            {reProg && (
+              <div className="mb-4" role="status" aria-live="polite">
+                <div className="flex items-baseline justify-between gap-2 mb-1">
+                  <span className="text-xs text-zinc-300">
+                    {reProg.state === 'done' ? 'Reclustered' : 'Reclustering…'}
+                  </span>
+                  <span className="text-xs text-zinc-400 tabular-nums">{reProg.pct}%</span>
+                </div>
+                <div
+                  className="h-2.5 rounded-full bg-zinc-800 overflow-hidden"
+                  role="progressbar" aria-valuemin={0} aria-valuemax={100} aria-valuenow={reProg.pct}
+                >
+                  <div
+                    className={`h-full transition-all duration-700 ${reProg.state === 'done' ? 'bg-emerald-500' : 'bg-teal-500'}`}
+                    style={{ width: `${reProg.pct}%` }}
+                  />
+                </div>
+                <div className="text-xs text-zinc-500 mt-1.5 leading-relaxed">{reProg.label}</div>
+                {reProg.state === 'running' && (
+                  <div className="text-[11px] text-zinc-600 mt-1">
+                    It keeps going if you close this box — the bar moves next to the Recluster button.
+                  </div>
+                )}
+              </div>
+            )}
+
             <div className="flex items-center gap-2">
               <button
                 onClick={recluster}
-                disabled={reclustering || weightsLoading || weightTotal <= 0}
+                disabled={reclustering || reProg?.state === 'running' || weightsLoading || weightTotal <= 0}
                 className="flex-1 text-sm text-white bg-teal-600 hover:bg-teal-500 disabled:opacity-40 rounded-lg px-3 py-2 transition-colors"
               >
                 {reclustering ? 'Reclustering…' : '🧮 Save & recluster'}
@@ -4600,7 +4692,7 @@ export default function AdminLinks({
                 disabled={reclustering}
                 className="text-sm text-zinc-400 hover:text-zinc-200 rounded-lg px-3 py-2 disabled:opacity-40"
               >
-                Cancel
+                {reProg ? 'Close' : 'Cancel'}
               </button>
             </div>
           </div>

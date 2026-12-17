@@ -12,7 +12,7 @@
 
 import { type DateWeights } from './config'
 import { getAppState, getDateWeights, setAppState } from './db'
-import { ensurePoolReady, markPoolChanged, poolCount } from './poolStore'
+import { ensurePoolReady, poolCount, queueRescore } from './poolStore'
 import { releaseLock, takeLock } from './poolLock'
 
 export interface ReclusterResult {
@@ -22,6 +22,8 @@ export interface ReclusterResult {
   total: number
   /** The rescore was handed to /api/cron/pool, which runs it within a minute or two. */
   queued?: boolean
+  /** Which queued rescore this is — what the page's progress bar waits for. */
+  ver?: number
 }
 
 /**
@@ -37,8 +39,8 @@ export interface ReclusterResult {
 export async function reclusterPool(explicit?: DateWeights): Promise<ReclusterResult> {
   const weights = explicit ?? (await getDateWeights())
   await ensurePoolReady()
-  await markPoolChanged({ rescore: true })
-  return { weights, scored: 0, skippedBlocked: 0, total: await poolCount().catch(() => 0), queued: true }
+  const ver = await queueRescore()
+  return { weights, scored: 0, skippedBlocked: 0, total: await poolCount().catch(() => 0), queued: true, ver }
 }
 
 

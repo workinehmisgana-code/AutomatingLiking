@@ -894,7 +894,7 @@ export default function AdminDashboard({
   // them back, because "where did that person go" must have an answer on screen.
   const [showIdle, setShowIdle] = useState(false)
   /** Which question the list is ordered to answer — see sortedUsers. */
-  const [userSort, setUserSort] = useState<'clicks' | 'pending' | 'comments' | 'gap' | 'name' | 'referrals'>('clicks')
+  const [userSort, setUserSort] = useState<'clicks' | 'pending' | 'comments' | 'gap' | 'days' | 'name' | 'referrals'>('clicks')
   const [deductingUser, setDeductingUser] = useState<string | null>(null)
   const [blockingUser, setBlockingUser] = useState<string | null>(null)
 
@@ -1542,6 +1542,10 @@ export default function AdminDashboard({
         clickCommentGap(b) - clickCommentGap(a) ||
         b.totalClicks - a.totalClicks
       )
+    if (userSort === 'days')
+      // Days with at least one click since their last payment, most first.
+      // dailyClicks starts at their own reset, and paying them resets it.
+      return b.dailyClicks.length - a.dailyClicks.length || b.totalClicks - a.totalClicks
     if (userSort === 'name') {
       return (a.profile?.name || a.name || a.email).localeCompare(
         b.profile?.name || b.name || b.email
@@ -2311,13 +2315,14 @@ export default function AdminDashboard({
           <select
             value={userSort}
             onChange={(e) => setUserSort(e.target.value as typeof userSort)}
-            title="Clicks: who is working. Pending pay: who you are about to pay, biggest first. Comments: what actually landed. Comments − clicks: most comments reported over links clicked first. Name: to find somebody."
+            title="Clicks: who is working. Pending pay: who you are about to pay, biggest first. Comments: what actually landed. Comments − clicks: most comments reported over links clicked first. Days worked: days with at least one link clicked since their last payment, most first. Name: to find somebody."
             className="bg-zinc-900 border border-zinc-700 rounded px-1.5 py-0.5 text-xs text-zinc-200 font-normal focus:outline-none focus:border-emerald-500"
           >
             <option value="clicks">clicks</option>
             <option value="pending">pending pay</option>
             <option value="comments">comments</option>
             <option value="gap">comments − clicks</option>
+            <option value="days">days worked since last payment</option>
             <option value="name">name</option>
             <option value="referrals">referral tree</option>
           </select>
@@ -2367,6 +2372,7 @@ export default function AdminDashboard({
               payHistory={payAdjustments[u.id] ?? []}
               autoBlocks={autoBlockCounts[u.id] ?? 0}
               showGap={userSort === 'gap'}
+              showDays={userSort === 'days'}
               u={u}
               pending={pendingByUser[u.id] ?? null}
               referral={referralByUser[u.id] ?? null}
@@ -3599,7 +3605,10 @@ function UserCard({
   payHistory,
   autoBlocks,
   showGap,
+  showDays,
 }: {
+  /** Show the days-worked chip (the list is sorted by it). */
+  showDays?: boolean
   /** Show the clicks-vs-comments gap chip (the list is sorted by it). */
   showGap?: boolean
   /** How many times the check has blocked them automatically. */
@@ -4001,6 +4010,16 @@ function UserCard({
               />
             )
           })()}
+          {showDays && (
+            <Chip
+              label="days worked"
+              value={u.dailyClicks.length.toLocaleString()}
+              title={
+                `Days with at least one link clicked since ${new Date(u.countingFrom).toLocaleDateString()} — ` +
+                'their last payment (or reset). The list is sorted by this number, most first.'
+              }
+            />
+          )}
           {/* WHEN THEIR TIKTOK ACCOUNT WAS MADE, read from its id — in place of
               the per-day rates and the repost count (reposts are still listed in
               the expanded details). Amber when it is under the minimum account
