@@ -34,6 +34,7 @@ const cache = read('lib/poolCache.ts')
 const db = read('lib/db.ts')
 const links = read('lib/adminLinks.ts')
 const videos = read('lib/videos.ts')
+const store = read('lib/poolStore.ts')
 
 console.log('the cache has the two properties that matter:')
 // A cache that only helps after the first result is useless exactly when the load
@@ -59,18 +60,36 @@ for (const [fn, key] of [
   ['getScanCoverage', 'scanCoverage'],
   ['getEffectivePlatformLimits', 'platformLimits'],
 ]) {
-  check(`  ${fn}`, new RegExp(`return cached\\('${key}'`).test(db) && db.includes(`${fn}Uncached`), true)
+  check(`  ${fn}`, new RegExp(`return (cached|watched|watchStamped)\\('${key}'`).test(db) && (db.includes(`${fn}Uncached`) || fn === 'getBlockedUrls'), true)
 }
 // Wrapped at the definition rather than at the call sites, because there are
 // twenty-odd callers and a cache that must be remembered will be forgotten.
 check('  one place, not twenty call sites', (db.match(/Uncached\(\)/g) ?? []).length >= 12, true)
 
+console.log('\nand the big ones reload only when their table was written (2026-12-21, 4,286 GB):')
+check('  the cache asks the write counters first', /pg_stat_user_tables/.test(db) && /export function watched</.test(cache), true)
+check('  a failed probe reloads, never "unchanged"', /writeProbe\(tables\)\.catch\(\(\) => null\)/.test(cache), true)
+check('  a delete always means the full load', (db.match(/\?\.del\) return null|c\.del \|\|/g) ?? []).length >= 5, true)
+for (const key of ['blockedUrls', 'linkTitles', 'linkCategories', 'linkStats', 'channelBios', 'scanCoverage', 'clickCounts']) {
+  check(`  ${key} is watched`, new RegExp(`(watched|watchStamped)\\('${key}'`).test(db), true)
+}
+check('  the worker feed asks for its own batch of categories',
+      /getLinkCategoriesFor\(ordered\.map/.test(read('app/api/app/links/route.ts')), true)
+check('  an upload asks about its own URLs only',
+      /getVerifyLinkUrlsAmong\(/.test(read('app/api/upload/route.ts')), true)
+check('  the rescore no longer downloads videos.json', !/const \{[^}]*getBlockedPoolUrls/.test(store), true)
+check('  publishing is spaced', /export const PUBLISH_EVERY_MS/.test(store) && /export function publishPlan/.test(store), true)
+check('  a rescore that dies does not block the publish', /RESCORE_TRIED_AT, String\(t0\)/.test(store), true)
+
 console.log('\nand the pool file is not downloaded per request either:')
 check('  videos.json is cached', /return cached\('videosJson'/.test(videos), true)
 check('  with an explicit invalidator', /export function invalidatePoolFile/.test(videos), true)
 check('  called when the pool is replaced',
-      /invalidatePoolFile\(\)/.test(read('lib/verifyMerge.ts')) &&
-        /invalidatePoolFile\(\)/.test(read('app/api/upload/route.ts')), true)
+      // Since the pool moved to Postgres the writers call markPoolChanged, which
+      // drops the cached file itself.
+      /invalidatePoolFile\(\)/.test(store.slice(store.indexOf('export async function markPoolChanged'))) &&
+        /markPoolChanged\(/.test(read('lib/verifyMerge.ts')) &&
+        /markPoolChanged\(/.test(read('app/api/upload/route.ts')), true)
 
 console.log('\nthe assembly itself is cached, for the CPU:')
 check('  buildAdminLinks is wrapped', /return cached\(`adminLinks:\$\{product\}`/.test(links), true)

@@ -21,7 +21,7 @@ import {
   getServingGenreWeights,
   getUserProfile,
   needsTiktokProfileFix,
-  getLinkCategories,
+  getLinkCategoriesFor,
   getLinkScans,
   getClusterDateShare,
   type LinkScanRow,
@@ -325,7 +325,11 @@ export async function GET(req: NextRequest) {
   // FALLBACK_COMMENT_CATEGORY ('competitors') — the audience most of the pool
   // turned out to belong to, and the one whose comments assume least about a
   // video we never managed to read.
-  const categories = await getLinkCategories().catch(() => ({}) as Record<string, string>)
+  // Asked for THIS BATCH ONLY. The whole table is 608k rows (56 MB) and every
+  // instance serving the feed used to hold a copy just to label ~100 links.
+  const categories = await getLinkCategoriesFor(ordered.map((v) => String(v.url))).catch(
+    () => ({}) as Record<string, string>
+  )
 
   // What "Extract comments" found on each link — used ONLY to choose which
   // PRODUCT to serve on it, never to decide where the link sits in the queue.

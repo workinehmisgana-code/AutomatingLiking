@@ -1,9 +1,7 @@
 {
   "search": {
     "platforms": [
-      "tiktok",
-      "youtube",
-      "instagram"
+      "tiktok"
     ],
     "genre": "humanizer",
     "run_genres": [

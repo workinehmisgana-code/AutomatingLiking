@@ -34,9 +34,9 @@ async function authorised(req: NextRequest): Promise<boolean> {
   return !process.env.CRON_SECRET
 }
 
-async function run(): Promise<NextResponse> {
+async function run(force = false): Promise<NextResponse> {
   try {
-    return NextResponse.json({ ok: true, ...(await publishPoolIfChanged()) })
+    return NextResponse.json({ ok: true, ...(await publishPoolIfChanged({ force })) })
   } catch (e) {
     return NextResponse.json({ error: `Pool publish failed: ${String(e)}` }, { status: 500 })
   }
@@ -49,5 +49,6 @@ export async function GET(req: NextRequest) {
 
 export async function POST(req: NextRequest) {
   if (!(await authorised(req))) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
-  return run()
+  // An admin asking by hand means NOW, whatever the spacing says (lib/poolStore).
+  return run(!isCron(req))
 }

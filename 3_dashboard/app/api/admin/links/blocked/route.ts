@@ -98,7 +98,8 @@ async function restoreToPool(
   }
   // Into the pool table; videos.json follows within a minute (lib/poolStore).
   await upsertPoolRows(restored)
-  await markPoolChanged()
+  // Urgent: an admin just unblocked these and is looking for them.
+  await markPoolChanged({ urgent: true })
   return missing.length
 }
 

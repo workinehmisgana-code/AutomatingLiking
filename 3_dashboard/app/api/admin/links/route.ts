@@ -81,7 +81,7 @@ export async function DELETE(req: NextRequest) {
     // (lib/poolStore, /api/cron/pool).
     await ensurePoolReady()
     const removed = await deletePoolUrls(Array.from(toDelete))
-    if (removed > 0) await markPoolChanged()
+    if (removed > 0) await markPoolChanged({ urgent: true })
     return NextResponse.json({ ok: true, removed, count: await poolCount() })
   } catch (e) {
     return NextResponse.json({ error: `Failed to update links: ${String(e)}` }, { status: 500 })

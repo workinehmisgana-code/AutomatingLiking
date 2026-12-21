@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server'
-import { saveLinkTitles, getAllVerifyLinkUrls, saveVerifyLinks } from '@/lib/db'
+import { saveLinkTitles, getVerifyLinkUrlsAmong, saveVerifyLinks } from '@/lib/db'
 import {
   countDateOnlyForPlatforms,
   deletePoolKeys,
@@ -167,7 +167,11 @@ export async function POST(req: NextRequest) {
   let checkError = ''
   if (mode !== 'dedupe' && incoming.length > 0) {
     const inPool = new Set(storedByKey.keys())
-    const waiting = new Set(await getAllVerifyLinkUrls().catch(() => [] as string[]))
+    // Only the uploaded URLs are asked about — not the whole staging list, which
+    // is 369k rows and was downloaded once per uploaded keyword.
+    const waiting = new Set(
+      await getVerifyLinkUrlsAmong(incoming.map((v) => String(v.url ?? '').trim())).catch(() => [] as string[])
+    )
     const toStage = new Set<string>()
     const candidates: { url: string; title: string; genre: string }[] = []
     for (const v of incoming) {

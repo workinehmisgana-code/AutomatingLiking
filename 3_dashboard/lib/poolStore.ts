@@ -10,8 +10,10 @@
 // is, as JSONB), and a change touches only its own rows. videos.json is still
 // what every READER downloads — the worker feed, the admin pages, the scripts —
 // but it is a SNAPSHOT of this table, written by publishPoolSnapshot() from the
-// every-minute /api/cron/pool once something has changed. A change therefore
-// reaches readers within about a minute (plus their own 5-minute cache).
+// every-minute /api/cron/pool once something has changed — at once when the
+// change is urgent (an admin is looking), otherwise at most every
+// PUBLISH_EVERY_MS, so a run of uploads is published together. Readers then
+// keep their copy for five minutes.
 //
 // Never write videos.json any other way now: the next publish overwrites it
 // from this table, so a direct write is lost within a minute.
@@ -24,7 +26,7 @@
 import { put } from '@vercel/blob'
 import { pool, getAppState, setAppState } from './db'
 import { fetchPoolRows, invalidatePoolFile } from './videos'
-import { type DateWeights } from './config'
+import { genreOfRow, type DateWeights } from './config'
 
 export type PoolRow = Record<string, unknown> & { url?: unknown }
 
@@ -241,6 +243,32 @@ const PUBLISHED = 'pool_published_ver'
 const RESCORE = 'pool_rescore_ver'
 const RESCORED = 'pool_rescored_ver'
 
+// ── HOW OFTEN, AND WHAT MAY JUMP THE QUEUE ───────────────────────────────────
+//
+// Publishing reads the WHOLE table out of the database (275 MB at 567k links)
+// and a rescore reads a slice of every row. Both used to run the minute after
+// ANY change — and a search session uploads a keyword a minute for hours, each
+// one asking for both. That was a rescore and a full publish every minute: the
+// largest single share of the 4,286 GB that left the database in three weeks.
+//
+// Nobody was served any fresher for it: readers keep their copy of videos.json
+// for five minutes. So the automatic work is now SPACED — changes that arrive
+// close together are published together — and only a person waiting on the
+// result (the Recluster button, an admin deleting or restoring links) is done
+// at the next minute, by marking the change URGENT.
+
+/** Automatic publishes are at least this far apart. */
+export const PUBLISH_EVERY_MS = 10 * 60_000
+/** Automatic rescores — and retries of one that failed — are at least this far apart. */
+export const RESCORE_EVERY_MS = 30 * 60_000
+
+const PUBLISHED_AT = 'pool_published_at'
+const RESCORE_TRIED_AT = 'pool_rescore_tried_at'
+/** The pool_ver somebody is waiting to see published. */
+const URGENT = 'pool_urgent_ver'
+/** The pool_rescore_ver somebody is waiting to see scored. */
+const RESCORE_URGENT = 'pool_rescore_urgent_ver'
+
 async function bump(key: string): Promise<number> {
   await getAppState(key) // creates app_kv if needed
   const { rows } = await pool.query<{ value: string }>(
@@ -306,9 +334,13 @@ export async function getRescoreState(): Promise<{
   return { wanted, scored, progress }
 }
 
-/** Queue a rescore and say which one it is (its pool_rescore_ver). */
-export async function queueRescore(): Promise<number> {
-  await markPoolChanged({ rescore: true })
+/**
+ * Queue a rescore and say which one it is (its pool_rescore_ver). `urgent`
+ * when a person is waiting for it (the Recluster button): it then runs at the
+ * next minute instead of waiting out RESCORE_EVERY_MS.
+ */
+export async function queueRescore(opts: { urgent?: boolean } = {}): Promise<number> {
+  await markPoolChanged({ rescore: true, urgent: opts.urgent })
   const ver = await num(RESCORE)
   // Only when nothing is running: a note from a run in flight is worth more
   // than "queued", and that run's end is not this press's end anyway.
@@ -318,10 +350,18 @@ export async function queueRescore(): Promise<number> {
   return ver
 }
 
-/** The pool changed: publish it soon. `rescore` when the scores moved too. */
-export async function markPoolChanged(opts: { rescore?: boolean } = {}): Promise<void> {
-  if (opts.rescore) await bump(RESCORE)
-  await bump(VER)
+/**
+ * The pool changed: publish it soon. `rescore` when the scores moved too.
+ * `urgent` when somebody is looking at the result — it is then published at
+ * the next minute rather than with the next spaced publish.
+ */
+export async function markPoolChanged(opts: { rescore?: boolean; urgent?: boolean } = {}): Promise<void> {
+  if (opts.rescore) {
+    const r = await bump(RESCORE)
+    if (opts.urgent) await setAppState(RESCORE_URGENT, String(r))
+  }
+  const v = await bump(VER)
+  if (opts.urgent) await setAppState(URGENT, String(v))
   invalidatePoolFile()
 }
 
@@ -453,11 +493,13 @@ export interface RescoreResult {
 export async function rescorePool(
   explicit?: DateWeights,
   /** Told each stage as it starts (pct is 0–100 of the RESCORE alone). */
-  say: (stage: RescoreStage, pct: number, label: string) => void | Promise<void> = () => {}
+  say: (stage: RescoreStage, pct: number, label: string) => void | Promise<void> = () => {},
+  /** `dryRun` works everything out and writes nothing (scripts/check-rescore-dry.ts). */
+  opts: { dryRun?: boolean } = {}
 ): Promise<RescoreResult> {
   await say('reading', 0, 'Reading every link…')
   // The caller has made sure the pool is live (ensurePoolReady).
-  const { getBlockedPoolUrls, getDateWeights, getLinkStats } = await import('./db')
+  const { getBlockedPairs, getDateWeights, getLinkStats } = await import('./db')
   const { overlayStats } = await import('./linkStats')
   const { computeDateScores } = await import('./dateScore')
   const weights = explicit ?? (await getDateWeights())
@@ -469,7 +511,8 @@ export async function rescorePool(
         'posted_date', data->'posted_date', 'scraped_at', data->'scraped_at',
         'like_count', data->'like_count', 'heart_count', data->'heart_count',
         'view_count', data->'view_count', 'date_score', data->'date_score',
-        'ds_r', data->'ds_r', 'ds_v', data->'ds_v', 'ds_h', data->'ds_h') AS d
+        'ds_r', data->'ds_r', 'ds_v', data->'ds_v', 'ds_h', data->'ds_h',
+        'genre', data->'genre') AS d
        FROM pool_link ORDER BY pos`
   )
   const videos = rows.map((r) => r.d)
@@ -479,8 +522,18 @@ export async function rescorePool(
   await say('reading', 25, `Read ${videos.length.toLocaleString()} links — reading their like counts…`)
   const stats = await getLinkStats().catch(() => ({}) as Awaited<ReturnType<typeof getLinkStats>>)
   overlayStats(videos, stats)
-  const blocked = new Set(await getBlockedPoolUrls().catch(() => [] as string[]))
-  const active = videos.filter((v) => !blocked.has(String(v.url ?? '')))
+  // WHICH LINKS ARE BLOCKED, FROM THE ROWS ALREADY IN HAND. A link is blocked
+  // for serving when it carries a block in ITS OWN genre — and the genre is on
+  // the row just read. This used to call getBlockedPoolUrls, which gets the
+  // genres by downloading and parsing all of videos.json on top of the 567k
+  // rows held here; from 2026-12-20 that no longer fitted in the function, the
+  // job died at this line every five minutes, and because publishing came
+  // after it NOTHING was published for a day.
+  const pairs = await getBlockedPairs().catch(() => [] as { url: string; genre: string }[])
+  const blockedIn = new Set<string>()
+  for (const p of pairs) blockedIn.add(`${p.genre}\n${p.url}`)
+  const active = videos.filter((v) => !blockedIn.has(`${genreOfRow(v as { genre?: unknown })}\n${String(v.url ?? '')}`))
+  blockedIn.clear()
   await say('scoring', 40, `Scoring ${active.length.toLocaleString()} links…`)
   const scored = computeDateScores(active as Parameters<typeof computeDateScores>[0], weights, (u) => stats[u]?.isPhoto)
 
@@ -492,6 +545,9 @@ export async function rescorePool(
       if (v[f] !== undefined && v[f] !== before[i][j]) (patch ??= {})[f] = v[f]
     })
     if (patch) patches.set(rows[i].url_key, patch)
+  }
+  if (opts.dryRun) {
+    return { weights, scored, skippedBlocked: videos.length - active.length, total: videos.length, changed: patches.size }
   }
   await say('saving', 50, `Saving ${patches.size.toLocaleString()} changed score(s)…`)
   const changed = await patchPoolRows(patches, (done, total) =>
@@ -540,64 +596,140 @@ export async function writePoolSnapshot(
 
 export interface PublishTick {
   ran: boolean
-  reason?: 'up-to-date' | 'busy'
+  /** 'waiting': something changed, and it is published with the next spaced run. */
+  reason?: 'up-to-date' | 'busy' | 'waiting'
   rescored?: RescoreResult
+  /** The rescore failed; the publish went ahead without it. */
+  rescoreError?: string
   published?: { rows: number; bytes: number }
   ms?: number
 }
 
 /**
+ * What the every-minute job should do now. Pure, so the rule can be checked
+ * without a database (scripts/check-pool-spacing.ts).
+ */
+export function publishPlan(s: {
+  now: number
+  force: boolean
+  ver: number
+  published: number
+  publishedAt: number
+  urgentVer: number
+  wantScore: number
+  scoredVer: number
+  rescoreTriedAt: number
+  urgentScore: number
+}): { score: boolean; publish: boolean } {
+  const needPublish = s.ver > s.published
+  const needScore = s.wantScore > s.scoredVer
+  const score =
+    needScore &&
+    (s.force || s.urgentScore > s.scoredVer || s.now - s.rescoreTriedAt >= RESCORE_EVERY_MS)
+  const publish =
+    needPublish &&
+    (s.force || s.urgentVer > s.published || s.now - s.publishedAt >= PUBLISH_EVERY_MS)
+  return { score, publish }
+}
+
+/**
  * The every-minute job: move the pool if it has never been moved, rescore if a
  * writer asked for it, and write videos.json if anything changed since the last
- * write. A change that lands while this runs bumps the counter past the value
- * read at the start, so the next minute publishes again.
+ * write — each no more often than its spacing allows, unless the change is
+ * urgent or `force` (an admin asking for it now). A change that lands while
+ * this runs bumps the counter past the value read at the start, so a later
+ * run publishes again.
  */
-export async function publishPoolIfChanged(): Promise<PublishTick> {
+export async function publishPoolIfChanged(opts: { force?: boolean } = {}): Promise<PublishTick> {
   const t0 = Date.now()
   await ensurePoolReady({ canMove: true, waitMs: 5_000 })
-  const [ver, published, wantScore, scoredVer] = await Promise.all([num(VER), num(PUBLISHED), num(RESCORE), num(RESCORED)])
+  const [ver, published, wantScore, scoredVer, publishedAt, rescoreTriedAt, urgentVer, urgentScore] =
+    await Promise.all([
+      num(VER), num(PUBLISHED), num(RESCORE), num(RESCORED),
+      num(PUBLISHED_AT), num(RESCORE_TRIED_AT), num(URGENT), num(RESCORE_URGENT),
+    ])
   if (ver <= published && wantScore <= scoredVer) return { ran: false, reason: 'up-to-date' }
+  const plan = publishPlan({
+    now: t0, force: !!opts.force, ver, published, publishedAt, urgentVer,
+    wantScore, scoredVer, rescoreTriedAt, urgentScore,
+  })
+  if (!plan.score && !plan.publish) return { ran: false, reason: 'waiting' }
   if (!(await takeLease(5 * 60_000))) return { ran: false, reason: 'busy' }
   try {
     let rescored: RescoreResult | undefined
+    let rescoreError: string | undefined
     // THE PROGRESS BAR: the rescore is the first 70% of it and writing
     // videos.json the rest. Only a run that rescores reports — a plain publish
     // is not what the Recluster button is waiting for.
-    const report = wantScore > scoredVer
+    const report = plan.score
     const result = () => rescored && {
       scored: rescored.scored, skippedBlocked: rescored.skippedBlocked,
       total: rescored.total, changed: rescored.changed,
     }
-    try {
-      if (report) {
+    if (plan.score) {
+      // STAMPED BEFORE THE WORK, and the urgency spent with it. A rescore that
+      // is killed outright (out of memory, out of time) runs no `catch` — and
+      // without this it was simply started again every five minutes, for a
+      // day, reading the whole pool each time. Now a run that dies is retried
+      // when the next automatic rescore is due, and the publish below is no
+      // longer held hostage by it.
+      await setAppState(RESCORE_TRIED_AT, String(t0))
+      if (urgentScore > scoredVer) await setAppState(RESCORE_URGENT, '0')
+      try {
         rescored = await rescorePool(undefined, (stage, pct, label) =>
           noteProgress({ ver: wantScore, stage, pct: 5 + pct * 0.65, label }))
         await setAppState(RESCORED, String(wantScore))
-        // A slow rescore leaves the write to the next minute rather than racing
-        // the function's time limit; the counter still says it is owed.
-        if (Date.now() - t0 > 150_000) {
+      } catch (e) {
+        // A failed rescore must not stop the pool being published: the links
+        // uploaded since the last publish are worth more than fresher scores.
+        rescoreError = String(e).slice(0, 200)
+        await noteProgress({
+          ver: wantScore, stage: 'failed', pct: 0,
+          label: `Failed: ${rescoreError.slice(0, 160)} — it is tried again with the next automatic rescore.`,
+        })
+      }
+      // A slow rescore leaves the write to the next minute rather than racing
+      // the function's time limit; the counter still says it is owed, and it
+      // is marked urgent so that minute does not wait out the spacing.
+      if (Date.now() - t0 > 150_000) {
+        const owed = await num(VER)
+        if (owed > published) await setAppState(URGENT, String(owed))
+        if (rescored) {
           await noteProgress({
             ver: wantScore, stage: 'done', pct: 100, result: result(),
             label: 'Scores saved. The served list is rewritten at the next minute.',
           })
-          return { ran: true, rescored, ms: Date.now() - t0 }
         }
+        return { ran: true, rescored, rescoreError, ms: Date.now() - t0 }
       }
-      const target = await num(VER)
+    }
+    // The rescore may have just changed the pool (it bumps pool_ver when it
+    // does), and scores somebody rescored are published with them.
+    const target = await num(VER)
+    const publishNow = target > published && (plan.publish || (rescored?.changed ?? 0) > 0)
+    if (!publishNow) {
+      if (report && rescored) {
+        await noteProgress({ ver: wantScore, stage: 'done', pct: 100, label: 'Done — no score moved.', result: result() })
+      }
+      return { ran: true, rescored, rescoreError, ms: Date.now() - t0 }
+    }
+    const tellPage = report && !!rescored
+    try {
       const rowsTotal = rescored?.total ?? 0
-      if (report) await noteProgress({ ver: wantScore, stage: 'publishing', pct: 70, label: 'Writing the served list…' })
-      const snap = await writePoolSnapshot('videos.json', report
+      if (tellPage) await noteProgress({ ver: wantScore, stage: 'publishing', pct: 70, label: 'Writing the served list…' })
+      const snap = await writePoolSnapshot('videos.json', tellPage
         ? (n) => noteProgress({
             ver: wantScore, stage: 'publishing', pct: 70 + (25 * n) / Math.max(1, rowsTotal),
             label: `Writing the served list: ${n.toLocaleString()} of ${rowsTotal.toLocaleString()} links`,
           })
         : undefined)
       await setAppState(PUBLISHED, String(target))
+      await setAppState(PUBLISHED_AT, String(Date.now()))
       invalidatePoolFile()
-      if (report) await noteProgress({ ver: wantScore, stage: 'done', pct: 100, label: 'Done.', result: result() })
-      return { ran: true, rescored, published: { rows: snap.rows, bytes: snap.bytes }, ms: Date.now() - t0 }
+      if (tellPage) await noteProgress({ ver: wantScore, stage: 'done', pct: 100, label: 'Done.', result: result() })
+      return { ran: true, rescored, rescoreError, published: { rows: snap.rows, bytes: snap.bytes }, ms: Date.now() - t0 }
     } catch (e) {
-      if (report) {
+      if (tellPage) {
         await noteProgress({
           ver: wantScore, stage: 'failed', pct: 0,
           label: `Failed: ${String(e).slice(0, 160)} — it is tried again at the next minute.`,

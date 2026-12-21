@@ -52,7 +52,7 @@ export async function POST(req: NextRequest) {
   try {
     // Queued: /api/cron/pool rescores the whole pool with the weights just
     // saved, within a minute or two (lib/recluster).
-    const r = await reclusterPool(weights)
+    const r = await reclusterPool(weights, { urgent: true })
     return NextResponse.json({ ok: true, ...r })
   } catch (e) {
     return NextResponse.json({ error: `Recluster failed: ${String(e)}` }, { status: 500 })

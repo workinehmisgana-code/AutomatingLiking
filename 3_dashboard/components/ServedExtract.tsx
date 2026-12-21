@@ -10,7 +10,7 @@ import { useEffect, useRef, useState } from 'react'
 // there is none left, so anything that interrupts it — an error, a closed tab —
 // is repaired by pressing the button again: it carries on where it stopped.
 
-interface JobInfo { since: number; until: number; total: number; done: number; withOurs: number; startedAt: number }
+interface JobInfo { since: number; until: number; total: number; done: number; withOurs: number; startedAt: number; genre: string; genreLabel: string }
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
 /** About 50 links a minute. */
@@ -26,6 +26,8 @@ export default function ServedExtract({ onDone }: { onDone?: () => void }) {
   const [sinceText, setSinceText] = useState('')
   const [count, setCount] = useState<number | null>(null)
   const [job, setJob] = useState<JobInfo | null>(null)
+  // The genre switch's position, as the server reads it: whose links are read.
+  const [genre, setGenre] = useState<{ id: string; label: string } | null>(null)
   const [running, setRunning] = useState(false)
   const [done, setDone] = useState(0)
   const [total, setTotal] = useState(0)
@@ -34,6 +36,8 @@ export default function ServedExtract({ onDone }: { onDone?: () => void }) {
   const [note, setNote] = useState('')
   const [state, setState] = useState<'idle' | 'running' | 'done' | 'stopped' | 'failed'>('idle')
   const stop = useRef(false)
+  // Asking which one: carry on with the unfinished extraction, or run a new one.
+  const [choosing, setChoosing] = useState(false)
 
   const since = mode === 'all' ? 0 : sinceText ? new Date(sinceText).getTime() : NaN
   const sinceOk = Number.isFinite(since)
@@ -43,7 +47,7 @@ export default function ServedExtract({ onDone }: { onDone?: () => void }) {
     if (!open || running) return
     fetch('/api/admin/links/scan-served')
       .then((r) => (r.ok ? r.json() : null))
-      .then((d) => setJob(d?.job ?? null))
+      .then((d) => { setJob(d?.job ?? null); if (d) setGenre({ id: d.genre ?? '', label: d.genreLabel ?? '' }) })
       .catch(() => {})
   }, [open, running])
 
@@ -145,10 +149,15 @@ export default function ServedExtract({ onDone }: { onDone?: () => void }) {
     }
   }
 
+  function startNew() {
+    setTotal(count ?? 0); setDone(0); setWithOurs(0)
+    void run(since, true)
+  }
+
   const shownTotal = total || job?.total || 0
   const shownDone = total ? done : job?.done ?? 0
   const pct = state === 'done' ? 100 : shownTotal ? Math.min(100, Math.round((100 * shownDone) / shownTotal)) : 0
-  const sameAsJob = !!job && sinceOk && job.since === since
+  const sameGenre = !!job && !!genre && job.genre === genre.id
 
   return (
     <>
@@ -175,6 +184,12 @@ export default function ServedExtract({ onDone }: { onDone?: () => void }) {
             <div className="text-xs text-zinc-500 mb-4 leading-relaxed">
               Reads the comments of every TikTok link that was handed to a worker and saves, for each link,
               our products&apos; comments and how many comments there are from everyone else.
+              {genre && (
+                <span className="block mt-1.5 text-zinc-400">
+                  Genre: <span className="text-zinc-200">{genre.label}</span>
+                  {genre.id ? ' links only — switch the genre at the top to All to read every genre.' : ' — every genre\'s links.'}
+                </span>
+              )}
             </div>
 
             <div className="space-y-2 mb-4">
@@ -202,15 +217,19 @@ export default function ServedExtract({ onDone }: { onDone?: () => void }) {
 
             {job && !running && state !== 'done' && (
               <div className="text-xs text-amber-300/90 bg-amber-500/10 border border-amber-500/30 rounded-lg p-2.5 mb-4 leading-relaxed">
-                An extraction of links served since {when(job.since)} stopped at{' '}
+                An extraction of {job.genreLabel} links served since {when(job.since)} stopped at{' '}
                 {job.done.toLocaleString()} of {job.total.toLocaleString()}.
-                <button
-                  type="button"
-                  onClick={() => { setTotal(job.total); setDone(job.done); setWithOurs(job.withOurs); void run(job.since, false) }}
-                  className="ml-2 underline text-amber-200 hover:text-white"
-                >
-                  Continue it
-                </button>
+                {sameGenre ? (
+                  <button
+                    type="button"
+                    onClick={() => { setTotal(job.total); setDone(job.done); setWithOurs(job.withOurs); void run(job.since, false) }}
+                    className="ml-2 underline text-amber-200 hover:text-white"
+                  >
+                    Continue it
+                  </button>
+                ) : (
+                  <span> Switch the genre at the top back to {job.genreLabel} to continue it.</span>
+                )}
               </div>
             )}
 
@@ -251,29 +270,13 @@ export default function ServedExtract({ onDone }: { onDone?: () => void }) {
                   type="button"
                   disabled={!sinceOk || count === 0}
                   onClick={() => {
-                    if (sameAsJob) { setTotal(job!.total); setDone(job!.done); void run(since, false); return }
-                    if (job && !confirm(
-                      `An unfinished extraction (since ${when(job.since)}, ${job.done.toLocaleString()} of ${job.total.toLocaleString()}) will be dropped and a new one started. Carry on?`
-                    )) return
-                    setTotal(count ?? 0); setDone(0); setWithOurs(0)
-                    void run(since, true)
+                    // An unfinished one exists: ask which, rather than decide.
+                    if (job) { setChoosing(true); return }
+                    startNew()
                   }}
                   className="flex-1 text-sm text-white bg-teal-600 hover:bg-teal-500 disabled:opacity-40 rounded-lg px-3 py-2 transition-colors"
                 >
-                  {sameAsJob ? '▶ Continue from where it stopped' : '💬 Start extracting'}
-                </button>
-              )}
-              {!running && sameAsJob && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    if (!confirm('Start again from the first link? What was read stays saved, but every link is read again.')) return
-                    setTotal(count ?? 0); setDone(0); setWithOurs(0)
-                    void run(since, true)
-                  }}
-                  className="text-sm text-zinc-400 hover:text-zinc-200 border border-zinc-700 rounded-lg px-3 py-2"
-                >
-                  Start over
+                  💬 Start extracting
                 </button>
               )}
               <button type="button" onClick={() => setOpen(false)} className="text-sm text-zinc-400 hover:text-zinc-200 rounded-lg px-3 py-2">
@@ -285,6 +288,63 @@ export default function ServedExtract({ onDone }: { onDone?: () => void }) {
                 Keep this page open while it runs. If it is closed or fails, press the button again and it carries on.
               </div>
             )}
+          </div>
+        </div>
+      )}
+
+      {/* CONTINUE, OR NEW? Asked when Start is pressed with an extraction unfinished. */}
+      {open && choosing && job && (
+        <div className="fixed inset-0 z-[60] flex items-center justify-center bg-black/70 p-4" onClick={() => setChoosing(false)}>
+          <div
+            className="bg-zinc-900 border border-zinc-700 rounded-xl max-w-md w-full p-5"
+            onClick={(e) => e.stopPropagation()}
+            role="dialog"
+            aria-modal="true"
+          >
+            <div className="text-sm font-semibold text-white mb-1">There is an unfinished extraction</div>
+            <div className="text-xs text-zinc-500 mb-4 leading-relaxed">Continue it, or run a new one?</div>
+
+            <button
+              type="button"
+              disabled={!sameGenre}
+              onClick={() => {
+                setChoosing(false)
+                setTotal(job.total); setDone(job.done); setWithOurs(job.withOurs)
+                void run(job.since, false)
+              }}
+              className="w-full text-left rounded-lg border border-teal-500/40 bg-teal-600/15 hover:bg-teal-600/25 disabled:opacity-40 disabled:hover:bg-teal-600/15 px-3 py-2.5 mb-2 transition-colors"
+            >
+              <div className="text-sm text-white">▶ Continue the unfinished one</div>
+              <div className="text-xs text-zinc-400 mt-0.5 leading-relaxed">
+                {job.genreLabel}, links served since {when(job.since)} — {job.done.toLocaleString()} of{' '}
+                {job.total.toLocaleString()} read. Only the {(job.total - job.done).toLocaleString()} left are read.
+              </div>
+              {!sameGenre && (
+                <div className="text-xs text-amber-300 mt-1">
+                  Switch the genre at the top back to {job.genreLabel} to continue it.
+                </div>
+              )}
+            </button>
+
+            <button
+              type="button"
+              disabled={!sinceOk || count === 0}
+              onClick={() => { setChoosing(false); startNew() }}
+              className="w-full text-left rounded-lg border border-zinc-700 bg-zinc-800/60 hover:bg-zinc-800 disabled:opacity-40 px-3 py-2.5 mb-4 transition-colors"
+            >
+              <div className="text-sm text-white">💬 Run a new one</div>
+              <div className="text-xs text-zinc-400 mt-0.5 leading-relaxed">
+                {genre?.label ?? ''}, links served since {sinceOk ? when(since) : '—'}
+                {count !== null ? ` — ${count.toLocaleString()} link(s), every one read from the first` : ''}.
+                The unfinished one is dropped; what it already read stays saved.
+              </div>
+            </button>
+
+            <div className="flex justify-end">
+              <button type="button" onClick={() => setChoosing(false)} className="text-sm text-zinc-400 hover:text-zinc-200 rounded-lg px-3 py-2">
+                Cancel
+              </button>
+            </div>
           </div>
         </div>
       )}

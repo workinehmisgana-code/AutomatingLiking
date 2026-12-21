@@ -1,10 +1,12 @@
 import { NextResponse, type NextRequest } from 'next/server'
 import { headers } from 'next/headers'
 import { auth } from '@/lib/auth'
-import { isAdminEmail } from '@/lib/config'
+import { DEFAULT_GENRE, genreLabel, isAdminEmail } from '@/lib/config'
+import { getAdminGenreScope } from '@/lib/adminGenre'
+import { getPoolGenreIndex } from '@/lib/videos'
 import {
   getAppState,
-  getScanRunUrls,
+  getScanRunUrlsTopUp,
   getServedTiktokUrls,
   recordScanRunBatch,
   saveLinkScan,
@@ -13,6 +15,7 @@ import {
   unblockPriorityExhausted,
 } from '@/lib/db'
 import { scanLink } from '@/lib/commentScan'
+import { cached } from '@/lib/poolCache'
 
 export const dynamic = 'force-dynamic'
 export const maxDuration = 60
@@ -21,6 +24,12 @@ export const maxDuration = 60
 // from the beginning, or since a time the admin picks — and save, per link,
 // our products' comments on it and the count and top comment of everybody
 // else's (saveLinkScan: the same record "Extract comments" writes).
+//
+// THE GENRE SWITCH DECIDES WHOSE LINKS. Like everything else on the Links page:
+// on Humanizer only humanizer links are read, on All every genre's. A link's
+// genre is the pool's (a link the pool no longer has counts as the default
+// genre, as it does everywhere else). The job remembers its genre, so it only
+// carries on under the same one.
 //
 // ONE JOB, KEPT ON THE SERVER, SO A FAILURE COSTS NOTHING. The job (app_kv
 // `served_scan_job`) fixes the window when it starts — `since` as asked, `until`
@@ -43,6 +52,8 @@ interface Job {
   /** ms since epoch; 0 = every link ever served. */
   since: number
   until: number
+  /** '' = every genre. */
+  genre: string
   runId: number
   startedAt: number
   finishedAt: number | null
@@ -58,8 +69,22 @@ async function readJob(): Promise<Job | null> {
   }
 }
 
-async function urlsFor(since: number, until: number): Promise<string[]> {
-  return (await getServedTiktokUrls(new Date(since), new Date(until))).filter((u) => TIKTOK.test(u))
+async function urlsFor(since: number, until: number, genre: string): Promise<string[]> {
+  const urls = (await getServedTiktokUrls(new Date(since), new Date(until))).filter((u) => TIKTOK.test(u))
+  if (!genre) return urls
+  const index = await getPoolGenreIndex()
+  return urls.filter((u) => (index.get(u) ?? DEFAULT_GENRE) === genre)
+}
+
+/**
+ * A JOB'S list, kept for the life of the instance. Its window is fixed when it
+ * starts (since..until), so the list is the same on every one of its requests
+ * — and it was being read out of the database again on each: 69,000 URLs,
+ * 1,700 times over, for one full extraction.
+ */
+function jobUrls(job: { since: number; until: number; genre?: string }): Promise<string[]> {
+  const g = job.genre ?? ''
+  return cached(`servedUrls:${job.since}:${job.until}:${g}`, 60 * 60_000, () => urlsFor(job.since, job.until, g))
 }
 
 function sinceOf(v: unknown): number | null {
@@ -90,16 +115,21 @@ async function stubborn<T>(fn: () => Promise<T>): Promise<T | null> {
 export async function GET(req: NextRequest) {
   if (!(await admin())) return NextResponse.json({ error: 'Forbidden' }, { status: 403 })
   try {
+    const genre = await getAdminGenreScope()
     const job = await readJob()
-    let jobInfo: (Job & { total: number; done: number }) | null = null
+    let jobInfo: (Job & { total: number; done: number; genreLabel: string }) | null = null
     if (job && !job.finishedAt) {
-      const [urls, done] = await Promise.all([urlsFor(job.since, job.until), getScanRunUrls(job.runId)])
-      jobInfo = { ...job, total: urls.length, done: urls.filter((u) => done.has(u)).length }
+      const g = job.genre ?? ''
+      const [urls, done] = await Promise.all([jobUrls(job), getScanRunUrlsTopUp(job.runId)])
+      jobInfo = {
+        ...job, genre: g, total: urls.length, done: urls.filter((u) => done.has(u)).length,
+        genreLabel: g ? genreLabel(g) : 'all genres',
+      }
     }
     const raw = req.nextUrl.searchParams.get('since')
     const since = raw === null ? null : sinceOf(raw)
-    const total = since === null ? null : (await urlsFor(since, Date.now())).length
-    return NextResponse.json({ job: jobInfo, total })
+    const total = since === null ? null : (await urlsFor(since, Date.now(), genre)).length
+    return NextResponse.json({ job: jobInfo, total, genre, genreLabel: genre ? genreLabel(genre) : 'all genres' })
   } catch (e) {
     return NextResponse.json({ error: `Could not read the job: ${String(e)}` }, { status: 500 })
   }
@@ -116,20 +146,24 @@ export async function POST(req: NextRequest) {
   const offset = Math.max(0, Number(body.offset) || 0)
 
   try {
+    const genre = await getAdminGenreScope()
     let job = await readJob()
-    const resumable = !!job && !job.finishedAt && job.since === since && !body.fresh
+    const resumable =
+      !!job && !job.finishedAt && job.since === since && (job.genre ?? '') === genre && !body.fresh
     if (!resumable) {
       const until = Date.now()
-      const label = since
-        ? `served since ${new Date(since).toISOString().slice(0, 16).replace('T', ' ')} UTC`
-        : 'every served link'
-      const runId = await startScanRun(`served|since=${since}|until=${until}`, label)
-      job = { since, until, runId, startedAt: until, finishedAt: null, withOurs: 0 }
+      const label =
+        `${genre ? genreLabel(genre) : 'all genres'} · ` +
+        (since
+          ? `served since ${new Date(since).toISOString().slice(0, 16).replace('T', ' ')} UTC`
+          : 'every served link')
+      const runId = await startScanRun(`served|genre=${genre || 'all'}|since=${since}|until=${until}`, label)
+      job = { since, until, genre, runId, startedAt: until, finishedAt: null, withOurs: 0 }
       await setAppState(JOB_KEY, JSON.stringify(job))
     }
     const j = job as Job
 
-    const [urls, done] = await Promise.all([urlsFor(j.since, j.until), getScanRunUrls(j.runId)])
+    const [urls, done] = await Promise.all([jobUrls(j), getScanRunUrlsTopUp(j.runId)])
     const total = urls.length
     const doneBefore = urls.filter((u) => done.has(u)).length
 

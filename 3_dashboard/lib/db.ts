@@ -1,5 +1,5 @@
 import { Pool } from 'pg'
-import { cached, invalidate, TTL } from './poolCache'
+import { cached, invalidate, TTL, watched, setWriteProbe, type Changed } from './poolCache'
 import { fold, flatFold, aliasMatchesProduct } from './lookalike'
 // Loaded for its side effect: this bundle's copy of the genre tables joins the
 // process-wide list of added genres (see lib/genreRegistry.ts).
@@ -117,6 +117,104 @@ export const pool =
   })
 
 if (!globalForPool._pgPool) globalForPool._pgPool = pool
+
+// ── What the watched reads (lib/poolCache) ask before reloading a table ──────
+//
+// Postgres's own write counters. One row per table, so asking costs nothing
+// next to the 10–135 MB the answer saves when it is "nothing was written".
+setWriteProbe(async (tables) => {
+  const { rows } = await pool.query<{ relname: string; ins: string; upd: string; del: string; boot: string }>(
+    `SELECT relname, n_tup_ins::text AS ins, n_tup_upd::text AS upd, n_tup_del::text AS del,
+            pg_postmaster_start_time()::text AS boot
+       FROM pg_stat_user_tables
+      WHERE schemaname = current_schema() AND relname = ANY($1::text[])`,
+    [tables]
+  )
+  const out: Record<string, { ins: number; upd: number; del: number }> = {}
+  for (const r of rows) out[r.relname] = { ins: Number(r.ins), upd: Number(r.upd), del: Number(r.del) }
+  return { boot: rows[0]?.boot ?? '', tables: out }
+})
+
+// Watermarks below come from dbNow() — the database's clock, since they are
+// compared with ITS timestamps, not this instance's.
+
+/**
+ * How far behind its watermark a delta re-reads. A row is stamped when its
+ * statement STARTS and seen when it commits, so a slow write can surface
+ * behind the mark; three minutes is far beyond any statement here, and reading
+ * a row twice costs nothing — every delta below is idempotent.
+ */
+const DELTA_MARGIN = `interval '3 minutes'`
+
+/** Where each watched read got to: the database time its value is complete up to. */
+const watchMarks: Record<string, string> = {}
+
+/**
+ * A watched read over a table whose rows are stamped when written (`stampCol`)
+ * and never deleted in the normal run of things: a full load once, then only
+ * the rows written since. A delete anywhere sends it back to the full load.
+ */
+function watchStamped<T>(
+  key: string,
+  table: string,
+  checkMs: number,
+  loadAll: () => Promise<T>,
+  /** Fold the rows written since `mark` (a timestamptz) into `prev`. */
+  foldSince: (prev: T, mark: string) => Promise<void>
+): Promise<T> {
+  return watched(key, {
+    tables: [table],
+    checkMs,
+    load: async () => {
+      const at = await dbNow()
+      void ensureDeltaIndexes()
+      const v = await loadAll()
+      watchMarks[key] = at
+      return v
+    },
+    delta: async (prev: T, ch: Changed) => {
+      const mark = watchMarks[key]
+      if (!mark || ch[table]?.del) return null
+      const at = await dbNow()
+      await foldSince(prev, mark)
+      watchMarks[key] = at
+      return prev
+    },
+  })
+}
+
+// The deltas filter on the stamp column, so each wants an index on it. Made
+// once, apart from the tables' own DDL and best-effort: without one a delta is
+// a filtered scan — slower, still correct, and still nothing like a download.
+let deltaIndexes: Promise<void> | null = null
+function ensureDeltaIndexes(): Promise<void> {
+  if (!deltaIndexes) {
+    deltaIndexes = (async () => {
+      const want: Record<string, string> = {
+        blocked_link_at_idx: 'blocked_link (blocked_at)',
+        link_title_at_idx: 'link_title (fetched_at)',
+        link_comment_scan_at_idx: 'link_comment_scan (scanned_at)',
+        link_category_at_idx: 'link_category (decided_at)',
+        channel_bio_at_idx: 'channel_bio (updated_at)',
+        link_stat_at_idx: 'link_stat (fetched_at)',
+      }
+      await ensureClickedTable()
+      // Asked first: CREATE INDEX IF NOT EXISTS still takes the table's lock to
+      // find out, and that would stall writers on every cold start.
+      const { rows } = await pool.query<{ indexname: string }>(
+        'SELECT indexname FROM pg_indexes WHERE schemaname = current_schema() AND indexname = ANY($1::text[])',
+        [Object.keys(want)]
+      )
+      const have = new Set(rows.map((r) => r.indexname))
+      for (const [name, on] of Object.entries(want)) {
+        if (!have.has(name)) await pool.query(`CREATE INDEX IF NOT EXISTS ${name} ON ${on}`).catch(() => {})
+      }
+    })().catch(() => {
+      deltaIndexes = null
+    })
+  }
+  return deltaIndexes
+}
 
 // Lazily create the per-user click-tracking table (runs once per process).
 let ensured: Promise<void> | null = null
@@ -1285,10 +1383,34 @@ export async function deleteVerifyLinks(urls: string[]): Promise<number> {
 }
 
 // Every URL currently in the verify-links staging list (lightweight — url only).
-export async function getAllVerifyLinkUrls(): Promise<string[]> {
+export function getAllVerifyLinkUrls(): Promise<string[]> {
+  // Watched: 369k URLs that a channel harvest asks for once per batch. Read
+  // again only when the staging list was actually written.
+  return watched('verifyUrls', {
+    tables: ['verify_link'],
+    checkMs: TTL.blocked,
+    load: async () => {
+      await ensureVerifyLinkTable()
+      const { rows } = await pool.query<{ url: string }>('SELECT url FROM verify_link')
+      return rows.map((r) => r.url)
+    },
+  })
+}
+
+/** Which of THESE urls are waiting in the staging list — for a caller holding a handful. */
+export async function getVerifyLinkUrlsAmong(urls: string[]): Promise<string[]> {
+  const clean = Array.from(new Set(urls.filter(Boolean)))
+  if (clean.length === 0) return []
   await ensureVerifyLinkTable()
-  const { rows } = await pool.query<{ url: string }>('SELECT url FROM verify_link')
-  return rows.map((r) => r.url)
+  const out: string[] = []
+  for (let i = 0; i < clean.length; i += 5000) {
+    const { rows } = await pool.query<{ url: string }>(
+      'SELECT url FROM verify_link WHERE url = ANY($1::text[])',
+      [clean.slice(i, i + 5000)]
+    )
+    for (const r of rows) out.push(r.url)
+  }
+  return out
 }
 
 /** Staged url → the genre it was staged under (its channel's). */
@@ -1580,7 +1702,54 @@ export async function getRetiredUrls(threshold: number): Promise<string[]> {
 export function getClickCountsByUrl(): Promise<Record<string, number>> {
   // Cached: see lib/poolCache. This is a whole-table read and it used to
   // run on every request that touched the link pool.
-  return cached('clickCounts', TTL.clicks, getClickCountsByUrlUncached)
+  //
+  // WATCHED, AND BROUGHT UP TO DATE BY ID. A click only ever ADDS a row, so
+  // between full loads the counts are refreshed for just the links clicked
+  // since (clicked_link.id > the last one seen). An un-click or a reset is a
+  // delete, and a delete sends this back to the full load.
+  return watched('clickCounts', {
+    tables: ['clicked_link'],
+    checkMs: TTL.clicks,
+    load: async () => {
+      const top = await clickTopId()
+      const v = await getClickCountsByUrlUncached()
+      clickMarks.clickCounts = top
+      return v
+    },
+    delta: async (prev, ch) => {
+      const c = ch.clicked_link
+      if (!c || c.upd || c.del || clickMarks.clickCounts === undefined) return null
+      const top = await clickTopId()
+      const { rows } = await pool.query<{ url: string; n: number }>(
+        `SELECT cl.url, COUNT(*)::int AS n
+           FROM clicked_link cl
+          WHERE cl.url IN (SELECT url FROM clicked_link WHERE id > $2)
+            AND cl.user_id NOT IN (
+                  SELECT id FROM "user" WHERE lower(email) = ANY($1::text[])
+                )
+          GROUP BY cl.url`,
+        [CLICK_EXCLUDED_EMAILS, clickMarks.clickCounts - CLICK_ID_MARGIN]
+      )
+      for (const r of rows) prev[r.url] = r.n
+      clickMarks.clickCounts = top
+      return prev
+    },
+  })
+}
+
+/** The newest click id each click-count read is complete up to. */
+const clickMarks: Record<string, number> = {}
+/**
+ * Ids are handed out when a click is written and seen when it commits, so two
+ * clicks can surface out of order. Re-reading the last few thousand ids covers
+ * that; a link counted twice is simply set to the same number twice.
+ */
+const CLICK_ID_MARGIN = 5000
+
+async function clickTopId(): Promise<number> {
+  await ensureClickedTable()
+  const { rows } = await pool.query<{ id: string }>('SELECT COALESCE(max(id), 0)::text AS id FROM clicked_link')
+  return Number(rows[0]?.id ?? 0)
 }
 
 async function getClickCountsByUrlUncached(): Promise<Record<string, number>> {
@@ -1844,7 +2013,34 @@ export async function getClickCountsByUrlForProduct(
 export function getClickCountsByProductAndUrl(): Promise<Record<string, Record<string, number>>> {
   // Cached: see lib/poolCache. This is a whole-table read and it used to
   // run on every request that touched the link pool.
-  return cached('clickCountsByProduct', TTL.clicks, getClickCountsByProductAndUrlUncached)
+  // Watched and refreshed by id, exactly as getClickCountsByUrl is.
+  return watched('clickCountsByProduct', {
+    tables: ['clicked_link'],
+    checkMs: TTL.clicks,
+    load: async () => {
+      const top = await clickTopId()
+      const v = await getClickCountsByProductAndUrlUncached()
+      clickMarks.clickCountsByProduct = top
+      return v
+    },
+    delta: async (prev, ch) => {
+      const c = ch.clicked_link
+      if (!c || c.upd || c.del || clickMarks.clickCountsByProduct === undefined) return null
+      const top = await clickTopId()
+      const { rows } = await pool.query<{ product: string; url: string; n: number }>(
+        `SELECT cl.product, cl.url, COUNT(*)::int AS n
+           FROM clicked_link cl
+          WHERE cl.product IS NOT NULL
+            AND cl.url IN (SELECT url FROM clicked_link WHERE id > $2)
+            AND cl.user_id NOT IN (SELECT id FROM "user" WHERE lower(email) = ANY($1::text[]))
+          GROUP BY cl.product, cl.url`,
+        [CLICK_EXCLUDED_EMAILS, clickMarks.clickCountsByProduct - CLICK_ID_MARGIN]
+      )
+      for (const r of rows) (prev[r.product] ??= {})[r.url] = r.n
+      clickMarks.clickCountsByProduct = top
+      return prev
+    },
+  })
 }
 
 async function getClickCountsByProductAndUrlUncached(): Promise<Record<string, Record<string, number>>> {
@@ -2069,7 +2265,17 @@ export interface ScanCoverage {
 export function getScanCoverage(): Promise<Record<string, ScanCoverage>> {
   // Cached: see lib/poolCache. This is a whole-table read and it used to
   // run on every request that touched the link pool.
-  return cached('scanCoverage', TTL.scan, getScanCoverageUncached)
+  //
+  // Watched: a scan rewrites one link's row and stamps it (scanned_at), so only
+  // the links scanned since the last look are read again.
+  return watchStamped('scanCoverage', 'link_comment_scan', TTL.scan, getScanCoverageUncached, async (prev, mark) => {
+    const { rows } = await pool.query<{ url: string; read_count: number; total_count: number | null; complete: boolean }>(
+      `SELECT url, read_count, total_count, complete FROM link_comment_scan
+        WHERE scanned_at > $1::timestamptz - ${DELTA_MARGIN}`,
+      [mark]
+    )
+    for (const r of rows) prev[r.url] = { read: r.read_count, total: r.total_count, complete: r.complete }
+  })
 }
 
 async function getScanCoverageUncached(): Promise<Record<string, ScanCoverage>> {
@@ -2120,6 +2326,34 @@ export async function getScanRunUrls(runId: number): Promise<Set<string>> {
     [runId]
   )
   return new Set(rows.map((r) => r.url))
+}
+
+// A long job asks "what has this run read so far?" on every one of its
+// requests — 1,700 of them for a full extraction — and the answer only grows.
+// So each instance keeps the set and reads just the links recorded since it
+// last looked (link_scan_event rows are stamped and never rewritten).
+const runUrlSets = new Map<number, { set: Set<string>; mark: string }>()
+
+/** The links this run has read. Kept and topped up; do not modify the Set. */
+export async function getScanRunUrlsTopUp(runId: number): Promise<Set<string>> {
+  await ensureClickedTable()
+  const at = await dbNow()
+  const have = runUrlSets.get(runId)
+  if (!have) {
+    const set = await getScanRunUrls(runId)
+    // One job at a time is the rule; an old run's set is not worth its memory.
+    runUrlSets.clear()
+    runUrlSets.set(runId, { set, mark: at })
+    return set
+  }
+  const { rows } = await pool.query<{ url: string }>(
+    `SELECT url FROM link_scan_event
+      WHERE run_id = $1 AND scanned_at > $2::timestamptz - ${DELTA_MARGIN}`,
+    [runId, have.mark]
+  )
+  for (const r of rows) have.set.add(r.url)
+  have.mark = at
+  return have.set
 }
 
 /**
@@ -3834,7 +4068,50 @@ export async function getServedTiktokUrls(from: Date, to: Date): Promise<string[
 export function getUrlsWithProductComments(): Promise<string[]> {
   // Cached: see lib/poolCache. This is a whole-table read and it used to
   // run on every request that touched the link pool.
-  return cached('urlsWithOurs', TTL.scan, getUrlsWithProductCommentsUncached)
+  //
+  // Watched. link_product_comment is rewritten for one link at a time, and only
+  // by saveLinkScan, which stamps that link's link_comment_scan row in the same
+  // breath — so "the links scanned since" is exactly "the links whose comments
+  // may have changed", and only those are asked about again.
+  return watched('urlsWithOurs', {
+    tables: ['link_comment_scan', 'link_product_comment'],
+    checkMs: TTL.scan,
+    load: async () => {
+      const at = await dbNow()
+      const v = await getUrlsWithProductCommentsUncached()
+      oursSet = new Set(v)
+      watchMarks.urlsWithOurs = at
+      return v
+    },
+    delta: async (_prev, ch) => {
+      const mark = watchMarks.urlsWithOurs
+      if (!mark || !oursSet || ch.link_comment_scan?.del) return null
+      const at = await dbNow()
+      const scanned = await urlsScannedSince(mark)
+      if (scanned.length > 0) {
+        const { rows } = await pool.query<{ url: string }>(
+          `SELECT DISTINCT url FROM link_product_comment
+            WHERE product IS NOT NULL AND url = ANY($1::text[])`,
+          [scanned]
+        )
+        for (const u of scanned) oursSet.delete(u)
+        for (const r of rows) oursSet.add(r.url)
+      }
+      watchMarks.urlsWithOurs = at
+      return Array.from(oursSet)
+    },
+  })
+}
+
+let oursSet: Set<string> | null = null
+
+/** Every link whose scan was saved since `mark` (with the delta margin). */
+async function urlsScannedSince(mark: string): Promise<string[]> {
+  const { rows } = await pool.query<{ url: string }>(
+    `SELECT url FROM link_comment_scan WHERE scanned_at > $1::timestamptz - ${DELTA_MARGIN}`,
+    [mark]
+  )
+  return rows.map((r) => r.url)
 }
 
 async function getUrlsWithProductCommentsUncached(): Promise<string[]> {
@@ -4965,7 +5242,16 @@ export async function getLinkCategoriesFor(urls: string[]): Promise<Record<strin
 export function getLinkCategories(): Promise<Record<string, string>> {
   // Cached: see lib/poolCache. This is a whole-table read and it used to
   // run on every request that touched the link pool.
-  return cached('linkCategories', TTL.pool, getLinkCategoriesUncached)
+  //
+  // Watched: 56 MB that changes when the categoriser runs. Each decision is
+  // stamped (decided_at), so only the ones made since are read again.
+  return watchStamped('linkCategories', 'link_category', TTL.pool, getLinkCategoriesUncached, async (prev, mark) => {
+    const { rows } = await pool.query<{ url: string; category: string }>(
+      `SELECT url, category FROM link_category WHERE decided_at > $1::timestamptz - ${DELTA_MARGIN}`,
+      [mark]
+    )
+    for (const r of rows) prev[r.url] = r.category
+  })
 }
 
 async function getLinkCategoriesUncached(): Promise<Record<string, string>> {
@@ -5018,7 +5304,14 @@ export async function clearLinkCategories(): Promise<number> {
 export function getChannelBios(): Promise<Record<string, string>> {
   // Cached: see lib/poolCache. This is a whole-table read and it used to
   // run on every request that touched the link pool.
-  return cached('channelBios', TTL.pool, getChannelBiosUncached)
+  // Watched: only the bios written since (updated_at) are read again.
+  return watchStamped('channelBios', 'channel_bio', TTL.pool, getChannelBiosUncached, async (prev, mark) => {
+    const { rows } = await pool.query<{ handle: string; bio: string }>(
+      `SELECT handle, bio FROM channel_bio WHERE updated_at > $1::timestamptz - ${DELTA_MARGIN}`,
+      [mark]
+    )
+    for (const r of rows) prev[r.handle] = r.bio
+  })
 }
 
 async function getChannelBiosUncached(): Promise<Record<string, string>> {
@@ -5290,12 +5583,57 @@ export async function unblockLinks(urls: string[], genre?: GenreFor): Promise<nu
 export function getBlockedPairs(): Promise<{ url: string; genre: string }[]> {
   // Cached: see lib/poolCache. This is a whole-table read and it used to
   // run on every request that touched the link pool.
-  return cached('blockedUrls', TTL.blocked, async () => {
-    await ensureClickedTable()
-    const { rows } = await pool.query<{ url: string; genre: string }>('SELECT url, genre FROM blocked_link')
-    return rows
+  //
+  // WATCHED, AND APPENDED TO. This was the most-repeated download of all — 32 MB
+  // a minute per instance — and a block is only ever ADDED in the normal run of
+  // things, so between full loads just the blocks made since (blocked_at) are
+  // read. An unblock is a delete, and a delete reloads the lot.
+  return watched('blockedUrls', {
+    tables: ['blocked_link'],
+    checkMs: TTL.blocked,
+    load: async () => {
+      await ensureClickedTable()
+      const at = await dbNow()
+      void ensureDeltaIndexes()
+      const { rows } = await pool.query<{ url: string; genre: string; recent: boolean }>(
+        `SELECT url, genre, blocked_at > now() - ${BLOCK_RECENT} AS recent FROM blocked_link`
+      )
+      // Only the newest blocks can come back in a delta's margin, so only they
+      // need remembering to keep a pair from being listed twice.
+      recentBlocks = new Set()
+      const pairs: { url: string; genre: string }[] = new Array(rows.length)
+      for (let i = 0; i < rows.length; i++) {
+        const r = rows[i]
+        if (r.recent) recentBlocks.add(`${r.genre}\n${r.url}`)
+        pairs[i] = { url: r.url, genre: r.genre }
+      }
+      watchMarks.blockedUrls = at
+      return pairs
+    },
+    delta: async (prev, ch) => {
+      const mark = watchMarks.blockedUrls
+      // An update only ever fills in a block's account, which is not read here.
+      if (!mark || !recentBlocks || ch.blocked_link?.del) return null
+      const at = await dbNow()
+      const { rows } = await pool.query<{ url: string; genre: string }>(
+        `SELECT url, genre FROM blocked_link WHERE blocked_at > $1::timestamptz - ${DELTA_MARGIN}`,
+        [mark]
+      )
+      for (const r of rows) {
+        const k = `${r.genre}\n${r.url}`
+        if (recentBlocks.has(k)) continue
+        recentBlocks.add(k)
+        prev.push({ url: r.url, genre: r.genre })
+      }
+      watchMarks.blockedUrls = at
+      return prev
+    },
   })
 }
+
+/** Wider than the delta margin, so the first delta after a load cannot miss its overlap. */
+const BLOCK_RECENT = `interval '15 minutes'`
+let recentBlocks: Set<string> | null = null
 
 /**
  * Every URL blocked in ANY genre.
@@ -5319,12 +5657,19 @@ export async function getBlockedUrls(): Promise<string[]> {
  */
 export async function getBlockedPoolUrls(): Promise<string[]> {
   const [pairs, index] = await Promise.all([getBlockedPairs(), getPoolGenreIndex()])
+  // Worked out once per change, not once per request: it walks every block
+  // there is, and both inputs are the same objects until one of them changes.
+  const m = blockedPoolMemo
+  if (m && m.pairs === pairs && m.n === pairs.length && m.index === index) return m.out.slice()
   const out = new Set<string>()
   for (const p of pairs) {
     if ((index.get(p.url) ?? DEFAULT_GENRE) === p.genre) out.add(p.url)
   }
-  return Array.from(out)
+  blockedPoolMemo = { pairs, n: pairs.length, index, out: Array.from(out) }
+  return blockedPoolMemo.out.slice()
 }
+
+let blockedPoolMemo: { pairs: unknown; n: number; index: unknown; out: string[] } | null = null
 
 /** url → the genres it is blocked in. For rows that carry their own genre. */
 export async function getBlockedIndex(): Promise<Map<string, Set<string>>> {
@@ -5487,28 +5832,42 @@ export async function saveLinkStats(
 export function getLinkStats(): Promise<Record<string, LinkStat>> {
   // Cached: see lib/poolCache. This is a whole-table read and it used to
   // run on every request that touched the link pool.
-  return cached('linkStats', TTL.pool, getLinkStatsUncached)
+  // Watched: only the counts refreshed since (fetched_at) are read again.
+  return watchStamped('linkStats', 'link_stat', TTL.pool, getLinkStatsUncached, async (prev, mark) => {
+    const { rows } = await pool.query<LinkStatRow>(
+      `SELECT url, heart_count, view_count, is_photo, fetched_at FROM link_stat
+        WHERE fetched_at > $1::timestamptz - ${DELTA_MARGIN}`,
+      [mark]
+    )
+    for (const r of rows) prev[r.url] = linkStatOf(r)
+  })
+}
+
+interface LinkStatRow {
+  url: string
+  heart_count: string | null
+  view_count: string | null
+  is_photo: boolean | null
+  fetched_at: Date
+}
+
+function linkStatOf(r: LinkStatRow): LinkStat {
+  return {
+    // bigint comes back as a string from pg; Number is safe at these magnitudes.
+    hearts: r.heart_count === null ? null : Number(r.heart_count),
+    views: r.view_count === null ? null : Number(r.view_count),
+    isPhoto: r.is_photo,
+    fetchedAt: r.fetched_at.toISOString(),
+  }
 }
 
 async function getLinkStatsUncached(): Promise<Record<string, LinkStat>> {
   await ensureClickedTable()
-  const { rows } = await pool.query<{
-    url: string
-    heart_count: string | null
-    view_count: string | null
-    is_photo: boolean | null
-    fetched_at: Date
-  }>('SELECT url, heart_count, view_count, is_photo, fetched_at FROM link_stat')
+  const { rows } = await pool.query<LinkStatRow>(
+    'SELECT url, heart_count, view_count, is_photo, fetched_at FROM link_stat'
+  )
   const out: Record<string, LinkStat> = {}
-  for (const r of rows) {
-    out[r.url] = {
-      // bigint comes back as a string from pg; Number is safe at these magnitudes.
-      hearts: r.heart_count === null ? null : Number(r.heart_count),
-      views: r.view_count === null ? null : Number(r.view_count),
-      isPhoto: r.is_photo,
-      fetchedAt: r.fetched_at.toISOString(),
-    }
-  }
+  for (const r of rows) out[r.url] = linkStatOf(r)
   return out
 }
 
@@ -5522,7 +5881,20 @@ export async function countLinkStats(): Promise<number> {
 export function getLinkTitles(): Promise<Record<string, string>> {
   // Cached: see lib/poolCache. This is a whole-table read and it used to
   // run on every request that touched the link pool.
-  return cached('linkTitles', TTL.pool, getLinkTitlesUncached)
+  //
+  // Watched: the biggest download there is (135 MB), and an upload only ever
+  // adds or re-stamps a few thousand of its rows (fetched_at) — so those are
+  // all that is read again.
+  return watchStamped('linkTitles', 'link_title', TTL.pool, getLinkTitlesUncached, async (prev, mark) => {
+    const { rows } = await pool.query<{ url: string; title: string }>(
+      `SELECT url, title FROM link_title WHERE fetched_at > $1::timestamptz - ${DELTA_MARGIN}`,
+      [mark]
+    )
+    for (const r of rows) {
+      if (r.title && !isGenericTitle(r.title)) prev[r.url] = r.title
+      else delete prev[r.url]
+    }
+  })
 }
 
 async function getLinkTitlesUncached(): Promise<Record<string, string>> {
@@ -5558,7 +5930,11 @@ export async function saveLinkTitles(titles: Record<string, string>): Promise<nu
 export function getUnrelatedCountsByUrl(): Promise<Record<string, number>> {
   // Cached: see lib/poolCache. This is a whole-table read and it used to
   // run on every request that touched the link pool.
-  return cached('unrelatedCounts', TTL.clicks, getUnrelatedCountsByUrlUncached)
+  return watched('unrelatedCounts', {
+    tables: ['unrelated_link'],
+    checkMs: TTL.clicks,
+    load: getUnrelatedCountsByUrlUncached,
+  })
 }
 
 async function getUnrelatedCountsByUrlUncached(): Promise<Record<string, number>> {
@@ -5832,7 +6208,37 @@ export async function linkHasProduct(url: string, product: string): Promise<bool
 export function getProductCommentCountsByUrl(): Promise<Record<string, Record<string, number>>> {
   // Cached: see lib/poolCache. This is a whole-table read and it used to
   // run on every request that touched the link pool.
-  return cached('ourCountsByUrl', TTL.scan, getProductCommentCountsByUrlUncached)
+  // Watched, by the links scanned since — see getUrlsWithProductComments.
+  return watched('ourCountsByUrl', {
+    tables: ['link_comment_scan', 'link_product_comment'],
+    checkMs: TTL.scan,
+    load: async () => {
+      const at = await dbNow()
+      const v = await getProductCommentCountsByUrlUncached()
+      watchMarks.ourCountsByUrl = at
+      return v
+    },
+    delta: async (prev, ch) => {
+      const mark = watchMarks.ourCountsByUrl
+      if (!mark || ch.link_comment_scan?.del) return null
+      const at = await dbNow()
+      const scanned = await urlsScannedSince(mark)
+      if (scanned.length > 0) {
+        const { rows } = await pool.query<{ url: string; product: string; n: number }>(
+          `SELECT url, product, COUNT(*)::int AS n
+             FROM link_product_comment
+            WHERE url = ANY($1::text[])
+            GROUP BY url, product`,
+          [scanned]
+        )
+        // A re-scan replaces a link's comments wholesale, so its entry is too.
+        for (const u of scanned) delete prev[u]
+        for (const r of rows) (prev[r.url] ??= {})[r.product] = r.n
+      }
+      watchMarks.ourCountsByUrl = at
+      return prev
+    },
+  })
 }
 
 async function getProductCommentCountsByUrlUncached(): Promise<Record<string, Record<string, number>>> {

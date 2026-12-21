@@ -50,7 +50,17 @@ interface Entry<T> {
 const store = new Map<string, Entry<unknown>>()
 
 /** Cleared caches, for the check script and the admin's own sanity. */
-export const cacheStats = { hits: 0, misses: 0, invalidations: 0 }
+export const cacheStats = {
+  hits: 0,
+  misses: 0,
+  invalidations: 0,
+  /** Watched reads that were due a check and found nothing written. */
+  kept: 0,
+  /** Watched reads brought up to date from only the rows that changed. */
+  deltas: 0,
+  /** Full loads of watched reads, by key. */
+  loads: {} as Record<string, number>,
+}
 
 /**
  * Memoise a whole-table read for `ttlMs`, with one query per cold entry.
@@ -123,3 +133,171 @@ export const TTL = {
   scan: 2 * 60_000,
   build: 30_000,
 } as const
+
+// ── Watched reads: reload only when the table was actually written ───────────
+//
+// WHY THE TTL ALONE WAS NOT ENOUGH, measured on 2026-12-21: 4,286 GB left the
+// database in three weeks. The tables had grown five-fold since the cache above
+// was written (link_title alone is a 135 MB download), and a TTL re-downloads a
+// table every few minutes on every warm instance WHETHER OR NOT ANYTHING IN IT
+// CHANGED. In a six-minute sample: link_title 4 times, link_category 5,
+// blocked_link 16 — about 2 GB to learn what was already in memory.
+//
+// So after `checkMs` a watched read does not reload. It asks Postgres one tiny
+// question — how many rows have been inserted, updated and deleted in the
+// tables this answer is built from (pg_stat_user_tables) — and:
+//
+//   nothing written        keep the value; cost: one row per table.
+//   only added / changed   `delta` folds in just the rows that moved.
+//   anything else          the full load, as before.
+//
+// The counters are Postgres's own, so no writer can forget to say it wrote —
+// which is what a hand-kept version number gets wrong the first time somebody
+// adds a new UPDATE. They trail a commit by about a second; that is added to
+// `checkMs`, and a writer in THIS instance still calls invalidate().
+//
+// WHAT KEEPS A DELTA HONEST. It may only run when the counters prove no row
+// was deleted (and, where the rows carry no change time, none updated), it
+// re-reads a margin behind its own watermark, and every value is thrown away
+// and loaded whole after `maxAgeMs` regardless.
+
+export interface TableWrites {
+  ins: number
+  upd: number
+  del: number
+}
+
+export interface WriteSnapshot {
+  /** When the database process started: its counters restart with it. */
+  boot: string
+  tables: Record<string, TableWrites>
+}
+
+/** Reads the write counters. Set by lib/db, which owns the connection. */
+export type WriteProbe = (tables: string[]) => Promise<WriteSnapshot>
+
+let writeProbe: WriteProbe | null = null
+
+export function setWriteProbe(p: WriteProbe | null): void {
+  writeProbe = p
+  probed = null
+}
+
+const watchedTables = new Set<string>()
+let probed: { at: number; tables: Set<string>; p: Promise<WriteSnapshot | null> } | null = null
+/** Entries that expire together share one probe. */
+const PROBE_REUSE_MS = 5_000
+
+function readWrites(need: string[]): Promise<WriteSnapshot | null> {
+  if (!writeProbe) return Promise.resolve(null)
+  const now = Date.now()
+  if (probed && now - probed.at < PROBE_REUSE_MS && need.every((t) => probed!.tables.has(t))) {
+    return probed.p
+  }
+  const tables = Array.from(watchedTables)
+  // A probe that fails means "unknown", which reloads — never "unchanged".
+  const p = writeProbe(tables).catch(() => null)
+  probed = { at: now, tables: new Set(tables), p }
+  return p
+}
+
+/** Which kinds of write each table has seen since the value was loaded. */
+export type Changed = Record<string, { ins: boolean; upd: boolean; del: boolean }>
+
+export interface WatchSpec<T> {
+  /** Every table the answer is read from. */
+  tables: string[]
+  /** How often to ask whether they were written. */
+  checkMs: number
+  /** Load whole at least this often, whatever the counters say. */
+  maxAgeMs?: number
+  load: () => Promise<T>
+  /**
+   * Fold what changed into `prev` and return the new value — or null when this
+   * kind of change needs the full load (a delete, usually).
+   */
+  delta?: (prev: T, changed: Changed) => Promise<T | null>
+}
+
+interface WatchEntry<T> extends Entry<T> {
+  stamp?: WriteSnapshot | null
+  loadedAt?: number
+}
+
+const DEFAULT_MAX_AGE_MS = 2 * 60 * 60_000
+
+/** What moved between two readings; null when they cannot be compared. */
+function compare(before: WriteSnapshot, after: WriteSnapshot, tables: string[]): Changed | null {
+  if (before.boot !== after.boot) return null
+  const out: Changed = {}
+  for (const t of tables) {
+    const a = before.tables[t]
+    const b = after.tables[t]
+    if (!a || !b) return null
+    // A counter that went backwards was reset; what happened meanwhile is unknown.
+    if (b.ins < a.ins || b.upd < a.upd || b.del < a.del) return null
+    out[t] = { ins: b.ins > a.ins, upd: b.upd > a.upd, del: b.del > a.del }
+  }
+  return out
+}
+
+export function watched<T>(key: string, spec: WatchSpec<T>): Promise<T> {
+  for (const t of spec.tables) watchedTables.add(t)
+  const now = Date.now()
+  const hit = store.get(key) as WatchEntry<T> | undefined
+  if (hit?.inflight) return hit.inflight
+  if (hit && hit.value !== undefined && now - hit.at < spec.checkMs) {
+    cacheStats.hits++
+    return Promise.resolve(hit.value)
+  }
+  const run = async (): Promise<{ value: T; stamp: WriteSnapshot | null; loadedAt: number }> => {
+    // Read BEFORE the data: a write that lands during the load is then newer
+    // than the stamp, so the next check sees it. Never the other way round.
+    const stamp = await readWrites(spec.tables)
+    const young = hit?.loadedAt !== undefined && now - hit.loadedAt < (spec.maxAgeMs ?? DEFAULT_MAX_AGE_MS)
+    if (hit && hit.value !== undefined && hit.stamp && stamp && young) {
+      const changed = compare(hit.stamp, stamp, spec.tables)
+      if (changed) {
+        if (!Object.values(changed).some((c) => c.ins || c.upd || c.del)) {
+          cacheStats.kept++
+          return { value: hit.value, stamp: hit.stamp, loadedAt: hit.loadedAt! }
+        }
+        if (spec.delta) {
+          // A delta that throws is not an answer; the full load is.
+          const next = await spec.delta(hit.value, changed).catch(() => null)
+          if (next !== null && next !== undefined) {
+            cacheStats.deltas++
+            return { value: next, stamp, loadedAt: hit.loadedAt! }
+          }
+        }
+      }
+    }
+    cacheStats.misses++
+    cacheStats.loads[key] = (cacheStats.loads[key] ?? 0) + 1
+    return { value: await spec.load(), stamp, loadedAt: Date.now() }
+  }
+  const inflight = run()
+    .then((r) => {
+      const entry: WatchEntry<T> = { value: r.value, at: Date.now(), stamp: r.stamp, loadedAt: r.loadedAt }
+      store.set(key, entry)
+      return r.value
+    })
+    .catch((e) => {
+      store.delete(key)
+      throw e
+    })
+  const pending: WatchEntry<T> = { at: now, inflight, value: hit?.value, stamp: hit?.stamp, loadedAt: hit?.loadedAt }
+  store.set(key, pending)
+  return inflight
+}
+
+/**
+ * Make every entry (or those under a prefix) due for its check NOW, keeping the
+ * value. For the check scripts: it is how a watched read's delta is exercised
+ * without waiting out `checkMs`.
+ */
+export function expireForCheck(prefix = ''): void {
+  for (const [k, e] of Array.from(store.entries())) {
+    if (k.startsWith(prefix) && !e.inflight) e.at = 0
+  }
+}

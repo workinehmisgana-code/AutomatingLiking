@@ -36,10 +36,14 @@ export interface ReclusterResult {
  * only queue it. Weights passed in must already be saved (setDateWeights): the
  * rescore reads the saved ones.
  */
-export async function reclusterPool(explicit?: DateWeights): Promise<ReclusterResult> {
+export async function reclusterPool(
+  explicit?: DateWeights,
+  /** `urgent`: a person pressed the button and is watching the bar. */
+  opts: { urgent?: boolean } = {}
+): Promise<ReclusterResult> {
   const weights = explicit ?? (await getDateWeights())
   await ensurePoolReady()
-  const ver = await queueRescore()
+  const ver = await queueRescore({ urgent: opts.urgent })
   return { weights, scored: 0, skippedBlocked: 0, total: await poolCount().catch(() => 0), queued: true, ver }
 }
 
