@@ -592,7 +592,17 @@ export default function AdminProductComments({
             ? `what made you switch to ${brand}? the flow reads really clean`
             : voice === 'recommendation'
               ? `i switched to ${brand} and mine passes now`
-              : `${brand} rewrites ai text so detectors read it as human`) + (s.emoji ? ' 🙌' : '')
+              : voice === 'story'
+                ? `last tuesday i had ten minutes left and ran it through ${brand}, my teacher said nothing`
+                : voice === 'tip'
+                  ? `run it through ${brand} before you hand it in`
+                  : voice === 'reaction'
+                    ? `wait ${brand} just saved my whole night!`
+                    : voice === 'agree'
+                      ? `this, ${brand} did the same for my group`
+                      : voice === 'skeptic'
+                        ? `i thought it was a gimmick until i tried ${brand}`
+                        : `${brand} rewrites ai text so detectors read it as human`) + (s.emoji ? ' 🙌' : '')
     )
   }
   const set = { emoji, splitBrand, quoteBrand, inSentence }
@@ -1164,6 +1174,11 @@ export default function AdminProductComments({
                 'curious — a question asked OF a person that wants a real answer, with the product folded in as a short aside.',
                 'recommendation — a person saying what they use and why it worked.',
                 'information — what the tool IS, stated flatly: no endorsement, no superlative, no first person.',
+                'story — a past-tense scene: one specific moment and what happened, with no verdict and no advice.',
+                'tip — an instruction to other viewers, starting with a verb ("run it through…", "before you…"): no "i", no praise.',
+                'reaction — a spontaneous burst ("wait…", "omg…", ends in "!"): no explanation, no advice.',
+                'agree — a reply backing up the comment above ("this", "same", "facts") plus one detail of your own.',
+                'skeptic — doubted it first, then changed their mind: doubt, then what convinced them.',
                 'Applies to the NEXT regeneration; stored comments are not rewritten.',
               ].join('\n')}
               className="bg-zinc-950 border border-zinc-700 rounded px-1.5 py-0.5 text-xs text-zinc-100 focus:outline-none focus:border-emerald-500"
@@ -1172,6 +1187,11 @@ export default function AdminProductComments({
               <option value="recommendation">recommendation</option>
               <option value="curious">curious</option>
               <option value="informational">information</option>
+              <option value="story">story</option>
+              <option value="tip">tip</option>
+              <option value="reaction">reaction</option>
+              <option value="agree">agree (reply)</option>
+              <option value="skeptic">skeptic</option>
             </select>
           </label>
           <span className="text-[11px] text-zinc-600">

@@ -236,6 +236,71 @@ const ENDORSING = new RegExp(
   'i'
 )
 
+// ── WHAT SEPARATES THE VOICES ───────────────────────────────────────────────
+//
+// A voice is a different kind of sentence, not a different tone of one. The
+// prompt asks for the difference; these make it a rule, because a model drifts
+// back to its favourite build (a first-person verdict) whatever it is told, and
+// a set whose voices all read alike was never mixed. A line that belongs to a
+// different voice than the one asked for is dropped - there is always another
+// line in the batch.
+const FIRST_PERSON = /\b(i|i'm|im|i've|ive|i'd|id|i'll|my|mine|me|we|our|ours|myself)\b/i
+// An instruction to the reader. The tip voice STARTS with one; no other voice may.
+const TIP_START = new RegExp(
+  '^(?:(?:try|use|run|paste|put|just|go\\s+(?:with|for)|stick\\s+(?:with|to)|start\\s+(?:with|by)|switch\\s+to|' +
+    "make\\s+sure|before\\s+you|if\\s+you|when\\s+you|don'?t|always|never|you\\s+(?:can|could|just|should|gotta|need)|" +
+    'pro\\s*tip)\\b|tip\\s*[:\\-])',
+  'i'
+)
+const ASKS_FOR = /\b(compar\w*|vs|versus|better|try|tried|trying|test|tested|testing|video|show|run|ever)\b/i
+const EXCLAIM_END = /!+\s*$/
+const REACT_OPEN = /^(wait|omg|ok\s+so|okay\s+so|no\s+way|not\s+me|bro|yo+|wow|hold\s+on|bruh|dude|hang\s+on|wtf)\b/i
+const AGREE_OPEN = /^(this|same|facts|exactly|100\s*%|yes|yep|true|agreed|seconding|so\s+true|literally|can\s+confirm|co-?sign|\^)/i
+const DOUBT_WORD =
+  /\b(thought|figured|assumed|skeptical|sceptical|doubted|didn'?t\s+believe|wasn'?t\s+sure|not\s+sure|too\s+good|gimmick|scam|fake|hesitant|rolled\s+my\s+eyes)\b/i
+// A SCENE: an occasion (a day, an hour, a "while i was...") or another person doing
+// something. This is what separates a story from a recommendation, which is also
+// first person and past tense ("i switched to it and mine passes") but has no
+// moment in it - it is a verdict, not an event.
+const SCENE = new RegExp(
+  String.raw`\b(last\s+\w+|yesterday|tonight|ago|that\s+(night|day|morning)|the\s+(night|day|morning)\s+before|` +
+    String.raw`\d+\s*(am|pm|minutes?|mins?|hours?|days?|weeks?)|at\s+\d|while\s+i|when\s+i|sitting|` +
+    String.raw`(was|were)\s+\w+ing|had\s+\w+\s+(left|minutes|hours)|(my|our)\s+(roommate|sister|brother|friend|` +
+    String.raw`teacher|prof|boss|mom|dad|group|client|class)\s+\w+)\b`,
+  'i'
+)
+
+/** Does this line belong to `voice`? false = it reads as some other voice. */
+export function fitsVoice(voice: string, line: string): boolean {
+  const t = stripEmoji(line).trim()
+  const q = isQuestion(t)
+  switch (voice) {
+    case 'question':
+      // The question voice ASKS FOR something from the creator - a comparison, a try, a
+      // video. A question about them with none of that in it is the curious voice.
+      return q && !FIRST_PERSON.test(t) && !TIP_START.test(t) && ASKS_FOR.test(t)
+    case 'curious':
+      return q
+    case 'informational':
+      return !q && !FIRST_PERSON.test(t) && !/\byou(r|'re|re)?\b/i.test(t) && !EXCLAIM_END.test(t)
+    case 'recommendation':
+      // A verdict: not a question, not an order, not a shout.
+      return !q && !TIP_START.test(t) && !EXCLAIM_END.test(t)
+    case 'story':
+      return !q && FIRST_PERSON.test(t) && SCENE.test(t) && !TIP_START.test(t) && !EXCLAIM_END.test(t)
+    case 'tip':
+      return !q && TIP_START.test(t) && !FIRST_PERSON.test(t) && !EXCLAIM_END.test(t)
+    case 'reaction':
+      return !q && (EXCLAIM_END.test(t) || REACT_OPEN.test(t)) && !TIP_START.test(t)
+    case 'agree':
+      return !q && AGREE_OPEN.test(t) && !TIP_START.test(t)
+    case 'skeptic':
+      return !q && DOUBT_WORD.test(t) && !EXCLAIM_END.test(t)
+    default:
+      return true
+  }
+}
+
 // Is anyone actually being addressed? The curious voice asks a person something;
 // a line with no "you" in it is a rhetorical question wearing a friendly tone.
 const SECOND_PERSON = new RegExp(String.raw`\b(you|your|you're|youre|u|ur)\b`, 'i')
@@ -360,6 +425,9 @@ export function sanitize(
     // Informational means informational: a line that endorses, compares or
     // speaks in the first person is a recommendation wearing a flat tone.
     if (style.voice === 'informational' && ENDORSING.test(s)) continue
+    // The voice asked for is the voice delivered: a line that reads as another
+    // voice (a verdict in a story set, a question in a tip set) is dropped.
+    if (!fitsVoice(style.voice, s)) continue
     if (opts.banCliches && CLICHES.test(s)) continue
     // Rejected everywhere, not behind a flag. The audience sets banned
     // comparison words but the MAIN set banned nothing, which is how the

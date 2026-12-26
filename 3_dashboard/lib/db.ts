@@ -7529,7 +7529,7 @@ export function ensureAdminTables(): Promise<void> {
         -- sane value; the backfill below carries whatever it was set to.
         ALTER TABLE product_comment_setting ADD COLUMN IF NOT EXISTS voice TEXT NOT NULL DEFAULT 'question';
         UPDATE product_comment_setting SET voice = CASE WHEN question THEN 'question' ELSE 'recommendation' END
-         WHERE voice IS NULL OR voice NOT IN ('question','recommendation','informational','curious');
+         WHERE voice IS NULL OR voice NOT IN ('question','recommendation','informational','curious','story','tip','reaction','agree','skeptic');
         -- The system prompt, when an admin has edited it on the comments page.
         -- NULL means "build it from the settings", which is the normal case.
         ALTER TABLE product_comment_setting ADD COLUMN IF NOT EXISTS prompt TEXT;

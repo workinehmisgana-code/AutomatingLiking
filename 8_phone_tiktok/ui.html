@@ -1,0 +1,374 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Phone TikTok</title>
+<style>
+  :root {
+    --bg:#0b0f14; --panel:#111823; --panel-2:#16202e; --line:#1e2a3a;
+    --ink:#e6edf6; --ink-dim:#8da2bd; --ink-faint:#5b6b82;
+    --accent:#2f81f7; --ok:#2ea043; --warn:#d29922; --bad:#f85149; --run:#58a6ff;
+    --radius:10px;
+    --font:"Segoe UI Variable Display","Segoe UI",system-ui,sans-serif;
+    --mono:"Cascadia Mono",Consolas,Menlo,monospace;
+  }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--ink); font:14px/1.5 var(--font); }
+  ::-webkit-scrollbar { width:10px; height:10px; } ::-webkit-scrollbar-thumb { background:#243245; border-radius:6px; }
+  .app { display:grid; grid-template-columns:210px 1fr; min-height:100vh; }
+  .side { background:var(--panel); border-right:1px solid var(--line); position:sticky; top:0; height:100vh; display:flex; flex-direction:column; }
+  .brand { padding:18px; border-bottom:1px solid var(--line); }
+  .brand h1 { margin:0; font-size:15px; } .brand p { margin:3px 0 0; font-size:11.5px; color:var(--ink-faint); }
+  nav { padding:10px; flex:1; }
+  nav button { display:block; width:100%; text-align:left; background:none; border:0; color:var(--ink-dim); font:inherit;
+    padding:9px 12px; border-radius:8px; cursor:pointer; margin-bottom:2px; }
+  nav button:hover { background:var(--panel-2); color:var(--ink); }
+  nav button.on { background:var(--accent); color:#fff; font-weight:600; }
+  nav button.sub { padding:5px 12px 5px 34px; font-size:13px; margin-bottom:0; }
+  nav button.sub.cur { color:var(--ink); background:var(--panel-2); font-weight:600; }
+  nav .sec { font-size:10.5px; text-transform:uppercase; letter-spacing:.8px; color:var(--ink-faint); padding:14px 12px 6px; }
+  .pcard p { margin:8px 0 0; }
+  .side-foot { border-top:1px solid var(--line); padding:12px 14px; font-size:12px; color:var(--ink-dim); }
+  .dot { display:inline-block; width:8px; height:8px; border-radius:50%; margin-right:6px; background:var(--ink-faint); }
+  .dot.ok { background:var(--ok); } .dot.bad { background:var(--bad); } .dot.run { background:var(--run); animation:pulse 1.2s infinite; }
+  @keyframes pulse { 50% { opacity:.35; } }
+  main { padding:22px 28px 60px; max-width:1100px; }
+  h2 { margin:0 0 4px; font-size:19px; } .sub { color:var(--ink-dim); margin:0 0 18px; }
+  h3 { margin:22px 0 8px; font-size:12px; text-transform:uppercase; letter-spacing:.8px; color:var(--ink-faint); }
+  .card { background:var(--panel); border:1px solid var(--line); border-radius:var(--radius); padding:16px 18px; margin-bottom:14px; }
+  .grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(130px,1fr)); gap:10px; }
+  .tile { background:var(--panel-2); border-radius:8px; padding:10px 12px; }
+  .tile b { display:block; font-size:22px; font-variant-numeric:tabular-nums; } .tile span { font-size:11.5px; color:var(--ink-dim); }
+  button.btn { background:var(--accent); color:#fff; border:0; border-radius:8px; padding:8px 14px; font:inherit; font-weight:600; cursor:pointer; }
+  button.btn:hover { filter:brightness(1.1); } button.btn:disabled { opacity:.4; cursor:default; }
+  button.btn.sec { background:var(--panel-2); color:var(--ink); border:1px solid var(--line); }
+  button.btn.bad { background:var(--bad); } button.btn.sm { padding:4px 10px; font-size:12.5px; }
+  input[type=text],input[type=number],input[type=time],textarea,select {
+    background:#0d1520; color:var(--ink); border:1px solid var(--line); border-radius:7px; padding:6px 9px; font:inherit; }
+  input[type=number] { width:78px; } input[type=time] { width:134px; } textarea { width:100%; min-height:84px; font-family:var(--mono); font-size:13px; }
+  input[type=range] { width:200px; accent-color:var(--accent); vertical-align:middle; }
+  .row { display:flex; align-items:center; gap:14px; padding:9px 0; border-bottom:1px solid var(--line); flex-wrap:wrap; }
+  .row:last-child { border-bottom:0; }
+  .row .lab { flex:0 0 250px; } .row .lab small { display:block; color:var(--ink-faint); font-size:12px; line-height:1.35; }
+  .row .ctl { flex:1; min-width:240px; display:flex; align-items:center; gap:8px; }
+  .row .ctl.col { display:block; }
+  .pct { width:46px; text-align:right; font-variant-numeric:tabular-nums; color:var(--ink-dim); }
+  .bar { display:flex; gap:10px; align-items:center; flex-wrap:wrap; }
+  table { width:100%; border-collapse:collapse; } th { text-align:left; font-size:11.5px; color:var(--ink-faint); font-weight:600; padding:6px 8px; }
+  td { padding:8px; border-top:1px solid var(--line); }
+  .badge { font-size:11.5px; padding:2px 9px; border-radius:20px; background:#0d1520; color:var(--ink-dim); }
+  .badge.posted,.badge.done { color:var(--ok); } .badge.failed,.badge.missed { color:var(--bad); }
+  .badge.running { color:var(--run); } .badge.pending { color:var(--warn); }
+  #log { background:#0a0e13; border:1px solid var(--line); border-radius:8px; font:12px/1.55 var(--mono); height:300px; overflow:auto; padding:10px; white-space:pre-wrap; }
+  .phone { display:flex; gap:18px; align-items:flex-start; flex-wrap:wrap; }
+  .phone img { width:250px; border-radius:14px; border:1px solid var(--line); background:#000; min-height:200px; }
+  .save-bar { position:fixed; bottom:0; left:210px; right:0; background:var(--panel); border-top:1px solid var(--line); padding:10px 28px;
+    display:none; align-items:center; gap:12px; z-index:5; }
+  .save-bar.on { display:flex; }
+  .warn { color:var(--warn); } .muted { color:var(--ink-dim); } .chips label { margin-right:14px; }
+  .toast { position:fixed; top:16px; right:16px; background:var(--panel-2); border:1px solid var(--line); border-left:3px solid var(--ok);
+    padding:10px 14px; border-radius:8px; z-index:9; display:none; max-width:360px; }
+  .toast.bad { border-left-color:var(--bad); }
+  .toggle { display:inline-flex; align-items:center; gap:8px; cursor:pointer; user-select:none; }
+  .toggle input { width:38px; height:20px; accent-color:var(--ok); }
+</style>
+</head>
+<body>
+<div class="app">
+  <aside class="side">
+    <div class="brand"><h1>Phone TikTok</h1><p>controls your own phone over Wi-Fi</p></div>
+    <nav id="nav"></nav>
+    <div class="side-foot" id="foot"></div>
+  </aside>
+  <main id="main"></main>
+</div>
+<div class="save-bar" id="savebar"><span>You have unsaved changes.</span>
+  <button class="btn" onclick="saveSettings()">Save settings</button>
+  <button class="btn sec" onclick="discard()">Discard</button></div>
+<div class="toast" id="toast"></div>
+
+<script>
+const $ = (s, r=document) => r.querySelector(s);
+const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+let S = null, saved = '', ST = null, tab = 'overview', page = 'phones', cur = '', PHS = [], DET = [], logSeq = 0, logText = '', lastShot = '', lastSig = '', autoShot = false, shotTimer = null;
+
+const GLOBAL = /^\/api\/(phones|adb|device|p\/)/;
+const pp = path => GLOBAL.test(path) ? path : path.replace('/api/', `/api/p/${cur}/`);
+const curName = () => (PHS.find(p => p.id === cur) || {}).name || '';
+async function api(path, body, method) {
+  path = pp(path);
+  const r = await fetch(path, body === undefined ? {} : {method: method || 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify(body)});
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(j.error || j.message || r.statusText);
+  return j;
+}
+function toast(msg, bad) { const t = $('#toast'); t.textContent = msg; t.className = 'toast' + (bad ? ' bad' : ''); t.style.display = 'block'; clearTimeout(t._t); t._t = setTimeout(() => t.style.display = 'none', 4000); }
+const act = async (fn, okMsg) => { try { const r = await fn(); if (okMsg) toast(okMsg); poll(); return r; } catch (e) { toast(e.message, true); } };
+
+/* ---------- settings model ---------- */
+const get = p => p.split('.').reduce((o, k) => o?.[k], S);
+const set = (p, v) => { const ks = p.split('.'), l = ks.pop(); ks.reduce((o, k) => o[k], S)[l] = v; dirty(); };
+function dirty() { $('#savebar').classList.toggle('on', JSON.stringify(S) !== saved); }
+async function saveSettings() { await act(async () => { const r = await api('/api/settings', S); S = r.settings; saved = JSON.stringify(S); dirty(); render(); }, 'Settings saved'); }
+function discard() { S = JSON.parse(saved); dirty(); render(); }
+
+/* field renderers: each returns HTML; ids carry the path */
+function row(label, help, ctl, col) { return `<div class="row"><div class="lab">${label}${help ? `<small>${help}</small>` : ''}</div><div class="ctl ${col ? 'col' : ''}">${ctl}</div></div>`; }
+function F(f) {
+  const v = get(f.p), id = f.p;
+  if (f.t === 'bool') return row(f.l, f.h, `<label class="toggle"><input type="checkbox" data-p="${id}" data-t="bool" ${v ? 'checked' : ''}> <span>${v ? 'On' : 'Off'}</span></label>`);
+  if (f.t === 'prob') return row(f.l, f.h, `<input type="range" min="0" max="100" step="1" value="${Math.round(v*100)}" data-p="${id}" data-t="prob"><span class="pct">${Math.round(v*100)}%</span>`);
+  if (f.t === 'int') return row(f.l, f.h, `<input type="number" min="0" value="${v}" data-p="${id}" data-t="int"> ${f.u ? `<span class="muted">${f.u}</span>` : ''}`);
+  if (f.t === 'range') return row(f.l, f.h, `<input type="number" step="any" min="0" value="${v[0]}" data-p="${id}" data-t="range" data-i="0"> <span class="muted">to</span> <input type="number" step="any" min="0" value="${v[1]}" data-p="${id}" data-t="range" data-i="1"> <span class="muted">${f.u || ''}</span>`);
+  if (f.t === 'list') return row(f.l, f.h, `<textarea data-p="${id}" data-t="list">${esc((v || []).join('\n'))}</textarea>`, true);
+  if (f.t === 'tabs') return row(f.l, f.h, `<span class="chips">${['Top','Videos','Users'].map(x => `<label><input type="checkbox" data-p="${id}" data-t="tabs" data-v="${x}" ${v.includes(x) ? 'checked' : ''}> ${x}</label>`).join('')}</span>`);
+}
+function section(title, fields) { return `<h3>${title}</h3><div class="card">${fields.map(F).join('')}</div>`; }
+
+document.addEventListener('input', e => {
+  const el = e.target, p = el.dataset.p; if (!p) return;
+  const t = el.dataset.t;
+  if (t === 'bool') { set(p, el.checked); el.nextElementSibling.textContent = el.checked ? 'On' : 'Off'; }
+  else if (t === 'prob') { set(p, el.value / 100); el.nextElementSibling.textContent = el.value + '%'; }
+  else if (t === 'int') set(p, Math.max(0, parseInt(el.value || 0)));
+  else if (t === 'range') { const a = [...get(p)]; a[+el.dataset.i] = parseFloat(el.value || 0); set(p, a); }
+  else if (t === 'list') set(p, el.value.split('\n').map(x => x.trim()).filter(Boolean));
+  else if (t === 'tabs') { const cur = new Set(get(p)); el.checked ? cur.add(el.dataset.v) : cur.delete(el.dataset.v); set(p, [...cur]); }
+  else if (t === 'win') { const [list, i, k, j] = p.split('|'); const w = get(list)[+i]; if (j !== undefined && j !== '') { w[k][+j] = parseFloat(el.value || 0); } else w[k] = el.value; dirty(); }
+});
+
+/* ---------- pages ---------- */
+const TABS = [['overview','Overview'],['schedule','Schedule'],['browse','Browsing'],['posting','Posting & queue'],['phone','Phone']];
+function nav() {
+  const list = PHS.map(p => {
+    const on = page === 'phone' && cur === p.id, d = p.device || {};
+    return `<button class="${on ? 'on' : ''}" onclick="openPhone('${p.id}')"><span class="dot ${p.job ? 'run' : d.connected ? 'ok' : 'bad'}"></span>${esc(p.name)}</button>` +
+      (on ? TABS.map(([k, n]) => `<button class="sub ${tab === k ? 'cur' : ''}" onclick="go('${k}')">${n}</button>`).join('') : '');
+  }).join('');
+  $('#nav').innerHTML = `<button class="${page === 'phones' ? 'on' : ''}" onclick="openPhones()">All phones</button><div class="sec">Phones</div>${list || '<p class="muted" style="padding:0 12px;font-size:12.5px">None added yet.</p>'}`;
+}
+function go(k) { tab = k; history.replaceState(null, '', `#${cur}/${k}`); lastSig = ''; render(); if (k === 'overview') shot(); }
+async function openPhones() {
+  page = 'phones'; history.replaceState(null, '', '#phones'); lastSig = ''; render();
+  await refreshPhones(); render();
+}
+async function openPhone(id, t) {
+  if (page === 'phone' && S && JSON.stringify(S) !== saved && !confirm('Discard unsaved changes to this phone\'s settings?')) return;
+  try {
+    cur = id; page = 'phone'; tab = TABS.some(x => x[0] === t) ? t : 'overview';
+    S = null; ST = null; logSeq = 0; logText = ''; lastShot = ''; lastSig = ''; clearInterval(shotTimer); autoShot = false;
+    history.replaceState(null, '', `#${cur}/${tab}`);
+    render();
+    const r = await api('/api/settings'); S = r.settings; saved = JSON.stringify(S); dirty();
+    await poll(); render(); if (tab === 'overview') shot();
+  } catch (e) { toast(e.message, true); }
+}
+function render() {
+  nav();
+  if (page === 'phones') { $('#main').innerHTML = phonesPage(); return; }
+  if (!S) { $('#main').innerHTML = '<p class="muted">Loading…</p>'; return; }
+  const f = {overview, schedule, browse, posting, phone}[tab]; $('#main').innerHTML = f(); afterRender();
+}
+
+/* ---------- all phones ---------- */
+async function refreshPhones() { PHS = (await api('/api/phones')).phones; DET = (await api('/api/adb')).detected; }
+function ago(t) { return t ? t.slice(11, 16) : ''; }
+function phonesPage() {
+  const cards = PHS.map(p => {
+    const d = p.device || {}, t = p.today || {};
+    return `<div class="card pcard"><div class="bar"><span class="dot ${p.job ? 'run' : d.connected ? 'ok' : 'bad'}"></span><b style="font-size:16px">${esc(p.name)}</b>
+      <span class="muted">${d.connected ? `${esc(d.model || '')} · ${d.via || ''} · battery ${d.battery ?? '?'}%${d.charging ? ' (charging)' : ''}` : 'not connected'}</span>
+      <span style="flex:1"></span>
+      <button class="btn sm" onclick="openPhone('${p.id}')">Open</button>
+      <button class="btn sec sm" onclick="renamePhone('${p.id}')">Rename</button>
+      <button class="btn sec sm" onclick="removePhone('${p.id}')">Remove</button></div>
+      <p>${p.job ? `<b>${esc(p.job.label)}</b> <span class="muted">${p.job.elapsed}s</span> <button class="btn bad sm" onclick="act(()=>api('/api/p/${p.id}/stop',{}))">Stop</button>` : '<span class="muted">Idle</span>'}
+        &nbsp;·&nbsp; <label class="toggle"><input type="checkbox" ${p.automation ? 'checked' : ''} onchange="act(()=>api('/api/p/${p.id}/automation',{enabled:this.checked}))"> Automation ${p.automation ? '<b style="color:var(--ok)">ON</b>' : 'off'}</label></p>
+      <p class="muted">${p.next ? `Next: ${p.next.kind === 'post' ? 'post' : 'browse'} at ${ago(p.next.at)}` : 'Nothing pending today'} · ${p.queue} video${p.queue === 1 ? '' : 's'} queued${p.dry_run ? ' · <span class="warn">dry run</span>' : ''}
+        · today: ${t.videos || 0} watched, ${t.likes || 0} liked, ${t.posts || 0} posted${t.errors ? `, <span class="warn">${t.errors} errors</span>` : ''}
+        ${p.last ? `<br>Last job (${p.last.at}): ${esc(p.last.kind)} · ${esc(p.last.status)} · ${esc(p.last.message)}` : ''}</p></div>`;
+  }).join('');
+  const todo = DET.filter(x => !x.registered);
+  return `<h2>All phones</h2><p class="sub">Each phone has its own settings, queue, schedule and log, and they run independently.</p>
+  ${PHS.length ? `<div class="bar" style="margin-bottom:12px"><button class="btn sec sm" onclick="act(()=>api('/api/phones/automation',{enabled:true}),'Automation ON for all')">Automation ON for all</button>
+    <button class="btn sec sm" onclick="act(()=>api('/api/phones/automation',{enabled:false}),'Automation OFF for all')">OFF for all</button></div>` : ''}
+  ${cards || '<div class="card"><p class="muted" style="margin:0">No phones added yet. Connect one below, then add it.</p></div>'}
+  <h3>Connected phones</h3><div class="card">${DET.length ? DET.map((x, i) => `<div class="row"><div class="lab"><b>${esc(x.model || 'Android phone')}</b><small>${esc(x.hw)} · ${x.transports.map(t => (/_adb-tls|:/.test(t) ? 'Wi-Fi' : 'USB')).join(' + ')}</small></div>
+      <div class="ctl">${x.registered ? `<span class="muted">Managed as <b>${esc((PHS.find(p => p.id === x.registered) || {}).name || x.registered)}</b></span>`
+        : `<input type="text" id="nm${i}" placeholder="Name, e.g. Phone ${PHS.length + 1}" style="width:200px"> <button class="btn sm" onclick="addPhone('${esc(x.hw)}', ${i})">Add this phone</button>`}</div></div>`).join('')
+      : '<p class="muted" style="margin:0">No phone detected. Pair and connect one below, or plug it in with USB debugging on.</p>'}</div>
+  <h3>Pair a new phone (once per phone)</h3><div class="card"><p class="muted" style="margin-top:0">On the phone: Settings → Developer options → Wireless debugging → Pair device with pairing code.</p>
+    <div class="bar"><input type="text" id="pip" placeholder="IP:PORT shown in the pairing dialog" style="width:260px"> <input type="text" id="pcode" placeholder="6-digit code" style="width:130px">
+    <button class="btn sm" onclick="devAct('pair',$('#pip').value,$('#pcode').value)">Pair</button></div></div>
+  <h3>Connect</h3><div class="card"><p class="muted" style="margin-top:0">The IP address & port on the main Wireless debugging screen (a different port from pairing). Needed after a reboot or Wi-Fi change.</p>
+    <div class="bar"><input type="text" id="cip" placeholder="IP:PORT" style="width:260px"><button class="btn sm" onclick="devAct('connect',$('#cip').value)">Connect</button></div></div>`;
+}
+async function addPhone(hw, i) { const r = await act(() => api('/api/phones/add', {hw, name: ($('#nm' + i) || {}).value || ''}), 'Phone added'); if (r) { await refreshPhones(); render(); } }
+async function renamePhone(id) { const n = prompt('Name for this phone', (PHS.find(p => p.id === id) || {}).name); if (n && n.trim()) { await act(() => api('/api/phones/rename', {id, name: n}), 'Renamed'); await refreshPhones(); render(); } }
+async function removePhone(id) { if (!confirm('Stop managing this phone? Its settings, queue and history stay on disk; nothing is deleted from the phone.')) return;
+  await act(() => api('/api/phones/remove', {id}), 'Removed'); await refreshPhones(); render(); }
+
+function tile(n, l) { return `<div class="tile"><b>${n ?? 0}</b><span>${l}</span></div>`; }
+function overview() {
+  const t = ST?.stats?.today || {}, tt = ST?.stats?.total || {}, job = ST?.job;
+  return `<h2>${esc(curName())}</h2><p class="sub">What this phone is doing right now and what it has done today.</p>
+  <div class="card"><div class="bar">
+    ${job ? `<span class="dot run"></span><b>${esc(job.label)}</b> <span class="muted">${job.elapsed}s so far</span> <button class="btn bad sm" onclick="act(()=>api('/api/stop',{}),'Stopping…')">Stop</button>`
+          : `<span class="dot ${ST?.device?.connected ? 'ok' : 'bad'}"></span><span>${ST?.device?.connected ? 'Idle' : 'Phone not connected, see the Phone tab'}</span>`}
+    <span style="flex:1"></span>
+    <label class="toggle" title="When on, the scheduled posts and sessions run by themselves while this window's program is running"><input type="checkbox" ${ST?.automation ? 'checked' : ''} onchange="act(()=>api('/api/automation',{enabled:this.checked}))"> <b>Automation ${ST?.automation ? 'ON' : 'OFF'}</b></label>
+  </div>
+  <div class="bar" style="margin-top:12px">
+    <button class="btn" ${job ? 'disabled' : ''} onclick="browseNow()">Browse now</button>
+    <input type="number" id="bmin" value="5" min="1" style="width:64px"> <span class="muted">minutes</span>
+    <span style="width:20px"></span>
+    <button class="btn sec" ${job ? 'disabled' : ''} onclick="postNow()">Post next video now</button>
+    <span class="muted">${(ST?.queue || []).length} in queue ${S.posting.dry_run ? '· <span class="warn">dry run is ON (won\'t publish)</span>' : ''}</span>
+  </div>
+  ${ST?.last ? `<p class="muted" style="margin:10px 0 0">Last job (${ST.last.at}): ${esc(ST.last.kind)} · ${esc(ST.last.status)} · ${esc(ST.last.message)}</p>` : ''}
+  </div>
+  <h3>Today</h3><div class="grid">
+    ${tile(t.videos,'videos watched')}${tile(t.likes,'likes')}${tile(t.saves,'saved')}${tile(t.follows,'follows')}${tile(t.comments,'comment views')}${tile(t.profiles,'profiles visited')}${tile(t.searches,'searches')}${tile(t.posts,'videos posted')}${tile(t.errors,'errors')}
+  </div>
+  <p class="muted" style="margin:8px 0 0">All time: ${tt.videos||0} watched · ${tt.likes||0} liked · ${tt.saves||0} saved · ${tt.profiles||0} profiles · ${tt.searches||0} searches · ${tt.posts||0} posted</p>
+  <h3>Activity</h3><div class="phone"><div style="flex:1;min-width:300px"><div id="log"></div></div>
+    <div><img id="shot" alt="phone screen"><div class="bar" style="margin-top:8px"><button class="btn sec sm" onclick="shot()">Refresh screen</button>
+      <label class="toggle"><input type="checkbox" ${autoShot ? 'checked' : ''} onchange="toggleShot(this.checked)"> live</label></div></div></div>`;
+}
+async function browseNow() { await act(() => api('/api/run', {kind:'browse', minutes: +$('#bmin').value || 5}), 'Browsing started'); }
+async function postNow() { await act(() => api('/api/run', {kind:'post'}), 'Posting started'); }
+function shot() { const i = $('#shot'); if (i) { lastShot = pp('/api/shot') + '?t=' + Date.now(); i.src = lastShot; } }
+function toggleShot(on) { autoShot = on; clearInterval(shotTimer); if (on) { shot(); shotTimer = setInterval(() => tab === 'overview' && shot(), 4000); } }
+
+function winEditor(list, withMinutes) {
+  const ws = get(list);
+  return `<div class="card">${ws.map((w, i) => `<div class="row"><div class="lab">${withMinutes ? 'Session' : 'Post'} ${i + 1}</div><div class="ctl">
+      <input type="time" value="${w.start}" data-p="${list}|${i}|start" data-t="win"> <span class="muted">to</span>
+      <input type="time" value="${w.end}" data-p="${list}|${i}|end" data-t="win">
+      ${withMinutes ? `<span class="muted">· lasts</span> <input type="number" value="${w.minutes[0]}" data-p="${list}|${i}|minutes|0" data-t="win"> <span class="muted">to</span> <input type="number" value="${w.minutes[1]}" data-p="${list}|${i}|minutes|1" data-t="win"> <span class="muted">min</span>` : ''}
+      <button class="btn sec sm" onclick="delWin('${list}',${i})">Remove</button></div></div>`).join('') || '<p class="muted">None.</p>'}
+    <div style="margin-top:10px"><button class="btn sec sm" onclick="addWin('${list}',${withMinutes})">+ Add ${withMinutes ? 'session' : 'post'} window</button></div></div>`;
+}
+function addWin(list, m) { get(list).push(m ? {start:'20:00', end:'22:00', minutes:[10,20]} : {start:'12:00', end:'14:00'}); dirty(); render(); }
+function delWin(list, i) { get(list).splice(i, 1); dirty(); render(); }
+
+function schedule() {
+  const items = ST?.plan?.items || [];
+  const nm = it => it.kind === 'post' ? 'Post a video' : `Browse ~${it.minutes} min`;
+  return `<h2>Schedule</h2><p class="sub">Each window gets one job at a random moment inside it, re-rolled every day. Two post windows means two posts a day.</p>
+  <div class="card"><div class="bar"><label class="toggle"><input type="checkbox" ${ST?.automation ? 'checked' : ''} onchange="act(()=>api('/api/automation',{enabled:this.checked}))"> <b>Automation ${ST?.automation ? 'ON' : 'OFF'}</b></label>
+    <span class="muted">Jobs only run while the dashboard program is running and the phone is connected.</span></div></div>
+  <h3>Today's plan</h3><div class="card">${items.length ? `<table><tr><th>Time</th><th>Job</th><th>Window</th><th>Status</th><th></th></tr>${items.map(it => `
+    <tr><td><b>${it.at.slice(11, 16)}</b></td><td>${nm(it)}</td><td class="muted">${it.window[0]}–${it.window[1]}</td>
+    <td><span class="badge ${it.status.replace(' ','')}">${it.status}</span> <span class="muted">${esc(it.note || '')}</span></td>
+    <td>${it.status === 'pending' ? `<button class="btn sec sm" onclick="act(()=>api('/api/plan/skip',{id:'${it.id}'}))">Skip</button>` : ''}</td></tr>`).join('')}</table>` : '<p class="muted">Nothing planned.</p>'}
+    <div style="margin-top:10px"><button class="btn sec sm" onclick="act(()=>api('/api/plan/reroll',{}),'New random times picked')">Re-roll pending times</button></div></div>
+  <h3>Post windows (videos uploaded)</h3>${F({p:'posting.enabled', t:'bool', l:'Posting enabled'}).replace('class="row"', 'class="row" style="margin-bottom:8px"')}${winEditor('posting.windows', false)}
+  <h3>Browsing sessions</h3><div class="card">${F({p:'sessions.enabled', t:'bool', l:'Scheduled browsing', h:'Also browse TikTok at random times in these windows.'})}</div>${winEditor('sessions.windows', true)}`;
+}
+
+function browse() {
+  const B = (k, t, l, h, u) => ({p: 'browse.' + k, t, l, h, u});
+  return `<h2>Browsing behaviour</h2><p class="sub">How the phone uses TikTok. Chances are per video. Higher time ranges look calmer.</p>` +
+  section('Feed and scrolling', [B('watch_seconds','range','Time on each video','Random between these','sec'), B('swipe_pause','range','Pause after each swipe','','sec'),
+    B('max_videos','int','Max videos per session','0 = no limit'), B('p_rewatch_back','prob','Swipe back to rewatch'), B('p_switch_tab','prob','Peek at the Following feed')]) +
+  section('Reactions', [B('p_like','prob','Like a video'), B('max_likes','int','Max likes per session'), B('p_save','prob','Save to favourites'), B('max_saves','int','Max saves per session'),
+    B('p_follow','prob','Follow the creator','Off by default'), B('max_follows','int','Max follows per session')]) +
+  section('Comments', [B('p_comments','prob','Open the comments'), B('comment_scrolls','range','Scroll down comments','times'), B('comment_dwell','range','Reading time per scroll','','sec')]) +
+  section('Creator profiles', [B('p_profile','prob','Visit the creator\'s profile'), B('profile_dwell','range','Time on profile','','sec'), B('profile_scrolls','range','Scroll the profile','times'), B('p_profile_video','prob','Open one of their videos')]) +
+  section('Search', [B('p_search','prob','Run a search'), B('search_queries','list','What to search','One per line. Letters and numbers only.'), B('search_tabs','tabs','Result tabs to look at'),
+    B('search_scrolls','range','Scroll the results','times'), B('search_dwell','range','Time on results','','sec'), B('p_search_open_result','prob','Open a result')]) +
+  section('Human touches', [B('p_idle','prob','Pause as if distracted'), B('idle_seconds','range','How long','','sec'), B('max_errors','int','Stop after this many errors in a row')]);
+}
+
+function posting() {
+  const P = (k, t, l, h, u) => ({p: 'posting.' + k, t, l, h, u});
+  const q = ST?.queue || [];
+  return `<h2>Posting & queue</h2><p class="sub">Add videos from this computer. Each scheduled post copies the next one to the phone, posts it, and removes the copy from the phone.</p>
+  ${S.posting.dry_run ? `<div class="card" style="border-color:var(--warn)"><b class="warn">Dry run is ON.</b> The phone will go all the way to the final Post screen and stop, so you can check it works. Switch it off below to really publish.</div>` : ''}
+  <div class="card"><div id="drop" style="border:2px dashed var(--line);border-radius:10px;padding:22px;text-align:center;cursor:pointer"
+      onclick="$('#up').click()" ondragover="event.preventDefault();this.style.borderColor='var(--accent)'" ondragleave="this.style.borderColor=''"
+      ondrop="event.preventDefault();this.style.borderColor='';upload(event.dataTransfer.files)">
+      <b>Drop videos here</b> <span class="muted">or click to choose from this computer</span>
+      <div id="upstat" class="muted" style="margin-top:6px"></div></div>
+    <input type="file" id="up" accept="video/*" multiple style="display:none" onchange="upload(this.files)">
+  ${q.length ? `<table style="margin-top:10px"><tr><th>Video</th><th>Caption (optional)</th><th></th></tr>${q.map((v, i) => `<tr><td>${esc(v.name)}<br><span class="muted">${v.mb} MB</span></td>
+    <td><input type="text" style="width:100%" value="${esc(v.caption)}" placeholder="blank = random caption + hashtags" onchange="act(()=>api('/api/queue/caption',{name:'${esc(v.name)}',caption:this.value}),'Caption saved')"></td>
+    <td style="white-space:nowrap">${i === 0 ? '<span class="badge pending">next</span>' : `<button class="btn sec sm" onclick="act(()=>api('/api/queue/first',{name:'${esc(v.name)}'}),'Will post next')">Post next</button>`}
+      <button class="btn sec sm" onclick="if(confirm('Remove from queue?'))act(()=>api('/api/queue/delete',{name:'${esc(v.name)}'}))">Remove</button></td></tr>`).join('')}</table>` : '<p class="muted" style="margin:10px 0 0">The queue is empty. Add videos above; a scheduled post with an empty queue is skipped.</p>'}
+  ${(ST?.posted || []).length ? `<p class="muted" style="margin:10px 0 0">Recently posted: ${(ST.posted).slice(-5).map(esc).join(', ')}</p>` : ''}</div>` +
+  section('Publishing', [P('dry_run','bool','Dry run','Stop at the final Post screen instead of publishing.'), P('enabled','bool','Posting enabled')]) +
+  section('Captions and hashtags', [P('captions','list','Random captions','Used when a video has no caption of its own. One per line. The phone types plain English letters only: other scripts are dropped.'),
+    P('hashtags','list','Hashtag pool','One per line, with or without #'), P('hashtags_per_post','range','Hashtags per post')]) +
+  section('Safety and retries', [P('min_battery','int','Skip posting below battery','unless charging','%'), P('max_tries','int','Tries per scheduled post'), P('retry_minutes','int','Wait between tries','','min'),
+    P('grace_minutes','int','Still run this long after a window closes','If the program was off or the phone busy','min')]);
+}
+function upload(files) {
+  files = [...files]; if (!files.length) return;
+  const st = $('#upstat'); let i = 0;
+  const next = () => {
+    if (i >= files.length) { st.textContent = ''; toast('Added to queue'); lastSig = ''; poll(); return; }
+    const f = files[i++];
+    if (!/\.(mp4|mov|m4v|webm|3gp)$/i.test(f.name)) { toast(f.name + ' is not a video', true); return next(); }
+    const x = new XMLHttpRequest();
+    x.open('POST', pp('/api/queue/upload')); x.setRequestHeader('X-Filename', encodeURIComponent(f.name));
+    x.upload.onprogress = e => { st.textContent = `Uploading ${f.name} (${i}/${files.length}) ${e.lengthComputable ? Math.round(e.loaded / e.total * 100) + '%' : ''}`; };
+    x.onload = () => { if (x.status !== 200) toast((JSON.parse(x.responseText || '{}').error) || 'Upload failed', true); next(); };
+    x.onerror = () => { toast('Upload failed', true); st.textContent = ''; };
+    x.send(f);
+  };
+  next();
+}
+
+function phone() {
+  const d = ST?.device || {};
+  return `<h2>${esc(curName())}: device</h2><p class="sub">Connection details for this phone. Pairing and adding phones is on the <a href="#phones" onclick="openPhones();return false" style="color:var(--accent)">All phones</a> page.</p>
+  <div class="card"><div class="bar"><span class="dot ${d.connected ? 'ok' : 'bad'}"></span><b>${d.connected ? 'Connected' : 'Not connected'}</b>
+    ${d.connected ? `<span class="muted">${esc(d.model || '')} · ${esc(d.hw)} · via ${d.via} · ${d.screen || ''} · battery ${d.battery ?? '?'}%${d.charging ? ' (charging)' : ''} · TikTok ${d.tiktok ? 'installed' : '<span class="warn">not found</span>'}</span>` : `<span class="muted">${esc(d.hw || '')}</span>`}</div>
+    ${d.battery != null && d.battery < 20 && !d.charging ? '<p class="warn" style="margin:8px 0 0">Battery is low. Plug the phone in.</p>' : ''}</div>
+  <h3>App</h3><div class="card"><div class="row"><div class="lab">TikTok app<small>auto finds the normal TikTok app</small></div><div class="ctl"><input type="text" value="${esc(S.device.package)}" data-p="device.package" data-t="txt" style="width:260px"></div></div></div>`;
+}
+document.addEventListener('input', e => { if (e.target.dataset.t === 'txt') set(e.target.dataset.p, e.target.value.trim() || 'auto'); });
+async function devAct(action, hostport, code) { const r = await act(() => api('/api/device', {action, hostport, code})); if (r) toast(r.output || 'Done'); }
+function afterRender() { if (tab !== 'overview') return; const el = $('#log'); el.textContent = logText; el.scrollTop = el.scrollHeight; const i = $('#shot'); if (i && lastShot) i.src = lastShot; }
+
+/* ---------- polling ---------- */
+function appendLog(lines) {
+  if (!lines.length) return;
+  logText += lines.map(l => l[1]).join('\n') + '\n'; logSeq = lines[lines.length - 1][0];
+  if (logText.length > 60000) logText = logText.slice(-40000);
+  const el = $('#log'); if (!el) return;
+  const stick = el.scrollTop + el.clientHeight >= el.scrollHeight - 30;
+  el.textContent = logText; if (stick) el.scrollTop = el.scrollHeight;
+}
+let busyEdit = () => document.activeElement && ['INPUT','TEXTAREA','SELECT'].includes(document.activeElement.tagName) && document.activeElement.type !== 'checkbox' && document.activeElement.type !== 'file';
+async function poll() {
+  try {
+    PHS = (await api('/api/phones')).phones;
+    if (page === 'phones') DET = (await api('/api/adb')).detected;
+    const working = PHS.filter(p => p.job).length, ready = PHS.filter(p => p.device && p.device.connected).length;
+    $('#foot').innerHTML = `<span class="dot ${working ? 'run' : ready ? 'ok' : 'bad'}"></span>${PHS.length} phone${PHS.length === 1 ? '' : 's'} · ${ready} connected${working ? ` · ${working} working` : ''}<br>Automation on for ${PHS.filter(p => p.automation).length}`;
+    if (page === 'phones') {
+      const sig = JSON.stringify([PHS, DET]);
+      if (sig !== lastSig && !busyEdit()) { lastSig = sig; render(); } else nav();
+      return;
+    }
+    if (!PHS.some(p => p.id === cur)) { return openPhones(); }
+    const r = await api('/api/state?seq=' + logSeq); ST = r; appendLog(r.log);
+    const slice = {overview: [r.job, r.last, r.stats, r.queue, r.device.connected, r.automation, S?.posting?.dry_run],
+                   schedule: [r.plan, r.automation], posting: [r.queue, r.posted], phone: [r.device], browse: 0}[tab];
+    const sig = JSON.stringify(slice);
+    if (S && slice !== 0 && sig !== lastSig && !busyEdit() && (tab === 'overview' || JSON.stringify(S) === saved)) { lastSig = sig; render(); } else nav();
+  } catch (e) { $('#foot').textContent = 'dashboard offline'; }
+}
+(async () => {
+  PHS = (await api('/api/phones')).phones;
+  const h = location.hash.slice(1).split('/');
+  if (h[0] === 'phones' || !PHS.length) await openPhones();
+  else await openPhone(PHS.some(p => p.id === h[0]) ? h[0] : PHS[0].id, h[1]);
+  setInterval(poll, 3000);
+})();
+</script>
+</body>
+</html>

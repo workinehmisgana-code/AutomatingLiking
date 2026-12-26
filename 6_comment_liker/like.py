@@ -1389,34 +1389,19 @@ def open_comments(page, timeout_ms: int = 12000) -> bool:
 
 
 def select_comments_tab(page) -> bool:
-    """Switch the side panel to its Comments tab, if it is not already there."""
+    """Switch the side panel to its Comments tab, if it is not already there.
+
+    A REAL click on the visible tab. The old version pressed elements from inside
+    page.evaluate: it hit a hidden [data-e2e="comments"] button, reported
+    success, and left the panel on "You may like" with no comments in it, so
+    video after video read "0 rows" (logged as "too deep to reach").
+    """
     try:
-        return bool(
-            page.evaluate(
-                """() => {
-                    if (document.querySelector('[data-e2e="comment-level-1"]')) return true
-                    const press = (el) => {
-                        if (!el) return false
-                        ;(el.closest('button, [role="tab"], [role="button"], a') || el).click()
-                        return true
-                    }
-                    // TikTok's own handle for the tab, when it is present.
-                    if (press(document.querySelector('[data-e2e="comments"]'))) return true
-                    // Otherwise find it by its label. Exact match, so "Comments"
-                    // wins and "180 comments" on the video's own counter does not.
-                    const nodes = Array.from(
-                        document.querySelectorAll('button, [role="tab"], span, p, div')
-                    )
-                    const tab = nodes.find((e) => {
-                        const t = (e.textContent || '').trim()
-                        if (t !== 'Comments' && t !== 'Comment') return false
-                        const r = e.getBoundingClientRect()
-                        return r.width > 0 && r.height > 0
-                    })
-                    return press(tab)
-                }"""
-            )
-        )
+        if page.query_selector('[data-e2e="comment-level-1"]'):
+            return True
+        tab = page.get_by_text("Comments", exact=True).locator("visible=true").first
+        tab.click(timeout=5000)
+        return True
     except Exception:  # noqa: BLE001
         return False
 
@@ -2775,10 +2760,10 @@ async ([targets, maxScrolls]) => {
     return { _error: 'comment panel did not open' }
   }
 
-  // The comment's own heart is DivLikeContainer. NOT [data-e2e=like-icon],
+  // The comment's own heart is [data-key-interaction=comment_like] (DivLikeContainer on older builds). NOT [data-e2e=like-icon],
   // which is the VIDEO's like, and not aria-label either — TikTok labels both
   // "Like video", so matching on that presses the wrong control entirely.
-  const heartIn = (row) => row.querySelector('[class*="DivLikeContainer"]')
+  const heartIn = (row) => row.querySelector('[data-key-interaction="comment_like"], [class*="DivLikeContainer"]')
 
   // Climb from the username until an ancestor holds exactly one heart. Which
   // wrapper carries data-e2e changes between builds; "the block that has both
@@ -2786,7 +2771,7 @@ async ([targets, maxScrolls]) => {
   const rowFor = (userEl) => {
     let el = userEl
     for (let up = 0; up < 8 && el; up++) {
-      if (el.querySelectorAll('[class*="DivLikeContainer"]').length === 1) return el
+      if (el.querySelectorAll('[data-key-interaction="comment_like"], [class*="DivLikeContainer"]').length === 1) return el
       el = el.parentElement
     }
     return null
@@ -2983,7 +2968,7 @@ async ([awemeId, pages]) => {
 DOM_SCAN_JS = """
 () => {
   const norm = (s) => (s || '').toLowerCase().replace(/[^a-z0-9]/g, '')
-  const heartIn = (row) => row.querySelector('[class*="DivLikeContainer"]')
+  const heartIn = (row) => row.querySelector('[data-key-interaction="comment_like"], [class*="DivLikeContainer"]')
 
   // Climb from the username until an ancestor holds exactly one heart — the
   // same rule CLICK_JS uses, and for the same reason: which wrapper carries
@@ -2992,7 +2977,7 @@ DOM_SCAN_JS = """
   const rowFor = (userEl) => {
     let el = userEl
     for (let up = 0; up < 8 && el; up++) {
-      if (el.querySelectorAll('[class*="DivLikeContainer"]').length === 1) return el
+      if (el.querySelectorAll('[data-key-interaction="comment_like"], [class*="DivLikeContainer"]').length === 1) return el
       el = el.parentElement
     }
     return null
@@ -3029,9 +3014,14 @@ DOM_SCAN_JS = """
   const likesOf = (row) => {
     const h = heartIn(row)
     if (!h) return null
-    const box = h.closest('[class*="DivLikeInfo"]') || h.parentElement
+    // The current build's heart is ONE button that carries its own count
+    // ("1"), with the timestamp and Reply beside it, so its parent's text must
+    // not be read. A like-less comment shows no number at all: that is 0.
+    const own = h.matches('[data-key-interaction="comment_like"]')
+    const box = own ? h : (h.closest('[class*="DivLikeInfo"]') || h.parentElement)
     if (!box) return null
     const t = (box.innerText || '').trim()
+    if (own && !t) return 0
     if (/[KMkm]/.test(t)) return null
     const m = t.match(/\\d[\\d,]*/)
     if (!m) return null
@@ -3070,11 +3060,11 @@ DOM_LIKE_JS = """
 async ([wantUser, wantText]) => {
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
   const norm = (s) => (s || '').toLowerCase().replace(/[^a-z0-9]/g, '')
-  const heartIn = (row) => row.querySelector('[class*="DivLikeContainer"]')
+  const heartIn = (row) => row.querySelector('[data-key-interaction="comment_like"], [class*="DivLikeContainer"]')
   const rowFor = (userEl) => {
     let el = userEl
     for (let up = 0; up < 8 && el; up++) {
-      if (el.querySelectorAll('[class*="DivLikeContainer"]').length === 1) return el
+      if (el.querySelectorAll('[data-key-interaction="comment_like"], [class*="DivLikeContainer"]').length === 1) return el
       el = el.parentElement
     }
     return null
@@ -3091,9 +3081,14 @@ async ([wantUser, wantText]) => {
   const likesOf = (row) => {
     const h = heartIn(row)
     if (!h) return null
-    const box = h.closest('[class*="DivLikeInfo"]') || h.parentElement
+    // The current build's heart is ONE button that carries its own count
+    // ("1"), with the timestamp and Reply beside it, so its parent's text must
+    // not be read. A like-less comment shows no number at all: that is 0.
+    const own = h.matches('[data-key-interaction="comment_like"]')
+    const box = own ? h : (h.closest('[class*="DivLikeInfo"]') || h.parentElement)
     if (!box) return null
     const t = (box.innerText || '').trim()
+    if (own && !t) return 0
     if (/[KMkm]/.test(t)) return null
     const m = t.match(/\\d[\\d,]*/)
     if (!m) return null
@@ -4329,8 +4324,13 @@ def main() -> int:
                                 landed += 1
                                 like_landed()
                             elif note.startswith("not found"):
-                                record(url, aweme, c, "fail:deep", note)
-                                unreachable += 1
+                                # 0 rows means the panel never showed comments (wrong
+                                # tab, still loading); it says nothing about depth.
+                                record(url, aweme, c, "fail:deep" if seen else "fail:dom", note)
+                                if seen:
+                                    unreachable += 1
+                                else:
+                                    failed += 1
                             else:
                                 # The click result distinguishes "never found the
                                 # comment" from "pressed it and nothing happened",

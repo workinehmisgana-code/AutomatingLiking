@@ -993,13 +993,44 @@ export function resolveMix(
   return out
 }
 
-export type CommentVoice = 'question' | 'recommendation' | 'informational' | 'curious'
+// Each voice is a different KIND OF SENTENCE, not a different tone of the same
+// one, so that a set mixing voices holds comments that cannot be mistaken for
+// each other. What tells them apart (person, tense, mood, punctuation) is
+// written out in prompts.ts (voiceShapeRule) and enforced in commentGen.ts
+// (sanitize), so a line that drifts into another voice is thrown away.
+//
+//   question        asks the CREATOR to compare / try / make a video on it   (?)
+//   curious         asks the creator about THEMSELVES, product as an aside   (?)
+//   recommendation  "i use it, here is what happened" - first person, a verdict
+//   informational   what it IS, flat - no I, no you, no opinion
+//   story           a past-tense scene: one specific moment, no verdict
+//   tip             an instruction to other viewers: starts with a verb, "you"
+//   reaction        a spontaneous burst - interjection / "!" - no explanation
+//   agree           a reply backing the comment above - starts "this"/"same"
+//   skeptic         doubted it first, then changed their mind
+export type CommentVoice =
+  | 'question'
+  | 'recommendation'
+  | 'informational'
+  | 'curious'
+  | 'story'
+  | 'tip'
+  | 'reaction'
+  | 'agree'
+  | 'skeptic'
 export const COMMENT_VOICES: readonly CommentVoice[] = [
   'question',
   'recommendation',
   'informational',
   'curious',
+  'story',
+  'tip',
+  'reaction',
+  'agree',
+  'skeptic',
 ] as const
+/** The voices whose comment is a question (ends in "?"). Every other voice is a statement. */
+export const QUESTION_VOICES: readonly CommentVoice[] = ['question', 'curious'] as const
 export function isCommentVoice(v: unknown): v is CommentVoice {
   return typeof v === 'string' && (COMMENT_VOICES as readonly string[]).includes(v)
 }

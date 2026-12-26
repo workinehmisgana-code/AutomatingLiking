@@ -624,7 +624,9 @@ export function voiceShapeRule(
         `"does it give better results than ${mention}?", "would you run the same test on ` +
         `${mention}?", "is it better than ${mention}?". ` +
         `What is in question is THEIRS, never ours. Never ask whether ${mention} is any ` +
-        `good, works, or is worth it. `
+        `good, works, or is worth it. ` +
+        `Written to the creator in the second person: never "i", "my" or "mine", and never ` +
+        `a statement, a tip or an exclamation. `
       )
     // The mirror image of the above: there the product is the subject, here the
     // PERSON is, and the product is an aside. That is what keeps it from
@@ -635,7 +637,9 @@ export function voiceShapeRule(
         `changed for them — ending in "?" and using "you". ` +
         `Mention the product in passing inside it, a few words at most, taking for granted ` +
         `it is good: ${ex.curiousAside}. ` +
-        `Never doubt it and never ask which is better. `
+        `Never doubt it and never ask which is better. ` +
+        `Never "i", "my" or "mine" - the whole comment is about THEM - and never a tip, a ` +
+        `story or an exclamation. `
       )
     // A person answering "what do you use?". Plainer, and it says something a
     // reader can act on.
@@ -643,14 +647,59 @@ export function voiceShapeRule(
       return (
         `Write as someone who uses it and recommends it, in the first person from their own ` +
         `experience — ${ex.recommendVerbs}. A ` +
-        `recommendation, never a slogan. `
+        `recommendation, never a slogan. It is a VERDICT on what you use: no question, no ` +
+        `instruction to the reader (never start with try, use, just, make sure), no ` +
+        `exclamation, and no scene-setting story. `
+      )
+    // A scene, not a verdict: the only voice that is built from a moment in time.
+    case 'story':
+      return (
+        `Write one tiny STORY in the first person and the PAST tense: a specific moment ` +
+        `(when it was, who was there or what was at stake) and what happened because you ` +
+        `used ${mention}. A scene, not a verdict - never "i recommend", never advice to ` +
+        `the reader, never a question, never an exclamation, and no praise words like ` +
+        `best or amazing. Let the outcome speak. `
+      )
+    // Addressed to the READER and made of an instruction: the one voice with an
+    // imperative in it, and the one with no "i".
+    case 'tip':
+      return (
+        `Give one practical TIP to other viewers, as an instruction. It starts with a verb ` +
+        `or with "you can", "you just", "if you", "before you" or "make sure", and says ` +
+        `what to do with ${mention} and when. Second person only: never "i", "my", "me" or ` +
+        `"mine", never a question, never an exclamation. A how-to, not praise. `
+      )
+    // A reflex, not a sentence somebody planned: fragments and an interjection.
+    case 'reaction':
+      return (
+        `Write a SPONTANEOUS REACTION: a short outburst from someone surprised or relieved. ` +
+        `Fragments, not a composed sentence. It starts with an interjection (wait, omg, ok ` +
+        `so, no way, not me, bro, hold on) or ends in "!" - ideally both. ${mention} is the ` +
+        `cause of the reaction. No advice, no explanation, no question, no comparison. `
+      )
+    // A reply to somebody else's comment: the only voice that talks to another commenter.
+    case 'agree':
+      return (
+        `Write a short REPLY backing up the comment above yours, as another commenter ` +
+        `agreeing. It STARTS with an agreement word - this, same, facts, exactly, 100%, can ` +
+        `confirm, seconding, so true - and then adds one detail of your own that involves ` +
+        `${mention}. Never a question, never an instruction, never a story. `
+      )
+    // Doubt first, conversion second. The only voice that begins by disagreeing.
+    case 'skeptic':
+      return (
+        `Write as someone who DOUBTED it first and came round: first person, one sentence, ` +
+        `doubt first (thought it was a gimmick, assumed it would be bad, wasn't sure, figured ` +
+        `it was too good to be true), then what changed your mind after trying ${mention}. ` +
+        `Never a question, never an instruction, never an exclamation. `
       )
     // What the thing IS, stated flatly. The least like an advert, because it
     // asks the reader for nothing.
     default:
       return (
         `State one plain fact and stop. No recommending, no praise, no superlatives, no ` +
-        `comparisons, nothing in the first person. Say what it does in ordinary words: ` +
+        `comparisons, nothing in the first person, no "you", no question, no exclamation. ` +
+        `Say what it does in ordinary words: ` +
         `${ex.plainFact}. `
       )
   }
@@ -668,6 +717,16 @@ function rewriteRule(style: CommentStyle, mention: string): string {
       return `Each original names something good. Fold it in as the aside, and ask about a related theme. `
     case 'recommendation':
       return `Keep the same core recommendation as the original — do not invent a new theme. `
+    case 'story':
+      return `Use the original only as the occasion of the story, then invent a NEW specific moment around it. `
+    case 'tip':
+      return `Turn what the original praises into an instruction for the viewer - what to do, not how good it is. `
+    case 'reaction':
+      return `Keep only what the original is pleased about, and react to it in a burst - do not explain it. `
+    case 'agree':
+      return `Treat the original as the comment you are agreeing with, and add a different detail of your own. `
+    case 'skeptic':
+      return `Keep what the original praises as the thing that changed your mind; invent the doubt that came before it. `
     default:
       return `Keep the fact the original states; drop the opinion and the first person. `
   }
@@ -693,7 +752,7 @@ export function outputRules(
 ): string {
   const q = style.voice === 'question' || style.voice === 'curious'
   return (
-    `EVERY comment: ${q ? 'ends in "?", ' : ''}` +
+    `EVERY comment: ${q ? 'ends in "?", ' : 'is a STATEMENT - no "?" anywhere in it, '}` +
     // Each input names its own exact length. Asking for a range produces a
     // clump — the model settles on one comfortable length and repeats it.
     (perLineLength
@@ -894,6 +953,11 @@ export const OPTION_PROMPT_KEYS = [
   'voice_question',
   'voice_informational',
   'voice_curious',
+  'voice_story',
+  'voice_tip',
+  'voice_reaction',
+  'voice_agree',
+  'voice_skeptic',
 ] as const
 export type OptionPromptKey = (typeof OPTION_PROMPT_KEYS)[number]
 export type OptionPrompts = Partial<Record<OptionPromptKey, string>>
@@ -910,6 +974,11 @@ export const OPTION_PROMPT_LABELS: Record<OptionPromptKey, string> = {
   voice_question: 'Voice: question',
   voice_informational: 'Voice: informational',
   voice_curious: 'Voice: curious',
+  voice_story: 'Voice: story',
+  voice_tip: 'Voice: tip',
+  voice_reaction: 'Voice: reaction',
+  voice_agree: 'Voice: agree',
+  voice_skeptic: 'Voice: skeptic',
 }
 
 /** The emoji sentence outputRules writes, on or off. */
@@ -1459,13 +1528,59 @@ export const COMMENT_SHAPES: Record<CommentVoice, readonly string[]> = {
     'starts with the thing you made or handed in ("my …", "our …")',
     'answers the video directly: starts with "this", "that" or "same", then what you use yourself',
     'starts with one filler word — honestly, ngl, tbh, lowkey, fr — then what happened',
-    'tells the reader to do it, starting with a verb (try, just use, go with), then your own reason',
     'drops the "i": starts with a past verb (switched to, been using, started on, ended up with)',
     'is about someone else noticing or asking — a teacher, a friend, a boss, a client, your group',
     'is a before-and-after: what kept going wrong, then what changed',
     'opens with a two-word reaction (ok so, wait no, not me) and then the experience',
     'is one flat statement with no reason given, as if answering "what do you use?"',
     'puts the result first and the name last',
+  ],
+  story: [
+    'starts with WHEN: a day or an occasion ("last tuesday", "the night before my …", "two weeks ago")',
+    'starts with WHERE you were or what you were doing ("sitting in the library", "on the bus", "at 2am")',
+    'starts with WHO else was there ("my roommate watched me …", "my sister asked …")',
+    'starts with what was about to go wrong ("i had ten minutes left and …")',
+    'starts with what you were stuck on, then what you did',
+    'is two short sentences-in-one joined by "and then" or "so"',
+    'ends on what the other person said or did, with no comment from you',
+  ],
+  tip: [
+    'starts with "run", "paste" or "put" and says what goes in first',
+    'starts with "before you" and names the step to do first',
+    'starts with "if you" and says what to do next',
+    'starts with "you can" and says what it saves you',
+    'starts with "just" and then one short action',
+    'starts with "make sure" and then the one thing to check',
+    'starts with "don\'t" and names the mistake it avoids',
+    'starts with "pro tip" or "tip:" and then one action',
+  ],
+  reaction: [
+    'starts with "wait" and then what just happened',
+    'starts with "omg" and is a fragment',
+    'starts with "ok so" and ends in "!"',
+    'starts with "no way" and names the surprise',
+    'starts with "not me" and then what you just did',
+    'starts with "bro" and is as short as the word count allows',
+    'starts with "hold on" and ends in "!"',
+  ],
+  agree: [
+    'starts with "this" and adds one detail ("this, and …")',
+    'starts with "same" and says how',
+    'starts with "facts" and then why',
+    'starts with "exactly" and finishes the thought',
+    'starts with "100%" and adds your own case',
+    'starts with "can confirm" and says what you saw',
+    'starts with "seconding this" and adds what you would add',
+    'starts with "so true" and says what it reminded you of',
+  ],
+  skeptic: [
+    'starts with "i thought" and what you assumed, then the turn',
+    'starts with "i was so skeptical" and then what changed',
+    'starts with "i figured" and then what actually happened',
+    'starts with "ngl i assumed" and then the turn',
+    'starts with "i didn\'t believe" and ends on what convinced you',
+    'starts with "i wasn\'t sure" and then what happened after',
+    'starts with "thought it was a gimmick" (no "i") and then the turn',
   ],
   informational: [
     'starts with what gets done, the name coming after',

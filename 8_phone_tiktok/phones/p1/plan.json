@@ -1,0 +1,78 @@
+{
+ "date": "2026-12-24",
+ "items": [
+  {
+   "id": "post-0",
+   "kind": "post",
+   "sig": "post|09:00|12:00|",
+   "window": [
+    "09:00",
+    "12:00"
+   ],
+   "at": "2026-12-24T09:01:17",
+   "end": "2026-12-24T12:00:00",
+   "status": "pending",
+   "tries": 0,
+   "note": ""
+  },
+  {
+   "id": "browse-0",
+   "kind": "browse",
+   "sig": "browse|08:00|11:00|[10, 20]",
+   "window": [
+    "08:00",
+    "11:00"
+   ],
+   "at": "2026-12-24T10:25:21",
+   "end": "2026-12-24T11:00:00",
+   "status": "pending",
+   "tries": 0,
+   "note": "",
+   "minutes": 16
+  },
+  {
+   "id": "browse-1",
+   "kind": "browse",
+   "sig": "browse|13:00|15:00|[10, 20]",
+   "window": [
+    "13:00",
+    "15:00"
+   ],
+   "at": "2026-12-24T14:44:26",
+   "end": "2026-12-24T15:00:00",
+   "status": "pending",
+   "tries": 0,
+   "note": "",
+   "minutes": 16
+  },
+  {
+   "id": "post-1",
+   "kind": "post",
+   "sig": "post|18:00|21:00|",
+   "window": [
+    "18:00",
+    "21:00"
+   ],
+   "at": "2026-12-24T19:54:52",
+   "end": "2026-12-24T21:00:00",
+   "status": "pending",
+   "tries": 0,
+   "note": ""
+  },
+  {
+   "id": "browse-2",
+   "kind": "browse",
+   "sig": "browse|19:00|22:00|[15, 30]",
+   "window": [
+    "19:00",
+    "22:00"
+   ],
+   "at": "2026-12-24T19:58:50",
+   "end": "2026-12-24T22:00:00",
+   "status": "pending",
+   "tries": 0,
+   "note": "",
+   "minutes": 25
+  }
+ ]
+}
