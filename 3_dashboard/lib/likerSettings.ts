@@ -94,7 +94,12 @@ const clamp = (n: number, lo: number, hi: number, fallback: number) =>
 export function parseLikerSettings(raw: unknown): LikerSettings {
   const o = (raw ?? {}) as Record<string, unknown>
   const d = LIKER_DEFAULTS
-  const num = (v: unknown, fb: number) => (typeof v === 'number' ? v : Number(v ?? NaN)) || fb
+  // Blank or unreadable = the default; a real 0 stays 0 ("floor" 0 and "watch" 0 are valid).
+  const num = (v: unknown, fb: number) => {
+    if (v === null || v === undefined || (typeof v === 'string' && v.trim() === '')) return fb
+    const n = typeof v === 'number' ? v : Number(v)
+    return Number.isFinite(n) ? n : fb
+  }
   const by = String(o.clusterBy ?? d.clusterBy)
   const threshold = clamp(num(o.threshold, d.threshold), 0.05, 1, d.threshold)
   // The floor can never reach the ceiling: a comment cannot be required to

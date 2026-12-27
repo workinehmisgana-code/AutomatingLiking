@@ -26,7 +26,7 @@ import { loadVideosJson } from './videos'
 import {
   getClickCountsByProductAndUrl,
   getUnrelatedCountsByUrl,
-  getBlockedUrls,
+  getBlockedChannelCounts,
   getBlockedPoolUrls,
   getLinkTitles,
   getEffectivePlatformLimits,
@@ -37,7 +37,15 @@ import {
   type LinkStat,
   getLinkCategories,
   getChannelBios,
-  ourRatioRetiredSet,
+  ratioRetiredHits,
+  getClickCountsForUrls,
+  getLinkCategoriesFor,
+  getLinkTitlesForUrls,
+  getProductCommentCountsForUrls,
+  getScanCoverageForUrls,
+  getLinkStatsForUrls,
+  getChannelBiosForHandles,
+  getRatioRetiredAmong,
 } from './db'
 import { overlayStats } from './linkStats'
 import { parsePostedDate } from './cluster'
@@ -209,7 +217,8 @@ export interface LinkQuery {
 export interface LinkCounts {
   total: number
   byPlatform: Record<string, number>
-  retired: number
+  /** null when the click counts were not loaded for this request (see needsFor). */
+  retired: number | null
   unrelated: number
   blocked: number
   /**
@@ -328,19 +337,37 @@ function assignClusters<T>(
  * Keyed by product, because the click counts and the retirement threshold are
  * scoped to it. Single-flighted, so twenty workers arriving together build once.
  */
-export function buildAdminLinks(product: string): Promise<{
-  rows: AdminLinkRow[]
-  counts: LinkCounts
-  keywords: string[]
-  genres: string[]
-  uploadDays: string[]
-  products: string[]
-  retirePlatforms: string[]
-}> {
-  return cached(`adminLinks:${product}`, TTL.build, () => buildAdminLinksUncached(product))
+/**
+ * Which of the big tables a build has to load. Everything else is filled in for the
+ * ONE WINDOW of rows the page shows (hydrateAdminLinks), from a lookup by URL.
+ *
+ * The pool, the block list and the report counts are always loaded: the list hides
+ * blocked links, and the pool is where the clusters come from. The rest are read whole
+ * only when the page's filters or sort look at them.
+ */
+export type LinkNeed = 'clicks' | 'titles' | 'ours' | 'categories' | 'bios' | 'stats' | 'ratio'
+export const ALL_NEEDS: readonly LinkNeed[] = ['clicks', 'titles', 'ours', 'categories', 'bios', 'stats', 'ratio']
+
+/** What this query's filters and sort read, so only those tables are loaded whole. */
+export function needsFor(qy: LinkQuery): LinkNeed[] {
+  const n = new Set<LinkNeed>()
+  if (qy.retiredOnly) { n.add('clicks'); n.add('stats'); n.add('ratio') }
+  if (qy.minClicks != null || qy.maxClicks != null || qy.sortCol === 'clicked_by') n.add('clicks')
+  if (qy.titleFilter) n.add('titles')
+  if (qy.oursFilter || qy.oursProduct || qy.minOurs != null || qy.maxOurs != null || qy.sortCol === 'ours') n.add('ours')
+  if (qy.category) n.add('categories')
+  if (qy.mediaFilter) n.add('stats')
+  if ((qy.q ?? '').trim()) {
+    const picked = (qy.searchIn ?? []).filter(isSearchField)
+    const fields: readonly SearchField[] = picked.length ? picked : DEFAULT_SEARCH_FIELDS
+    if (fields.includes('title')) n.add('titles')
+    if (fields.includes('bio')) n.add('bios')
+  }
+  // 'cluster', 'pos', 'rank' and 'unrelated' come from the pool or the always-loaded counts.
+  return Array.from(n)
 }
 
-async function buildAdminLinksUncached(product: string): Promise<{
+export type BuiltLinks = {
   rows: AdminLinkRow[]
   counts: LinkCounts
   keywords: string[]
@@ -348,52 +375,58 @@ async function buildAdminLinksUncached(product: string): Promise<{
   uploadDays: string[]
   products: string[]
   retirePlatforms: string[]
-}> {
-  const [videos, clicksByProduct, unrelatedCounts, blockedUrls, titles, effective, blockedPool] = await Promise.all([
-    loadVideosJson().catch(() => []),
-    getClickCountsByProductAndUrl().catch(() => ({}) as Record<string, Record<string, number>>),
-    getUnrelatedCountsByUrl().catch(() => ({}) as Record<string, number>),
-    getBlockedUrls().catch(() => [] as string[]),
-    getLinkTitles().catch(() => ({}) as Record<string, string>),
-    getEffectivePlatformLimits().catch(() => ({ retirePlatforms: new Set<string>() })),
-    // Blocked FOR THIS LINK'S GENRE — what the serve paths withhold. The
-    // any-genre list above is for the channel counts, which are about having
-    // rejected a channel's videos at all.
-    getBlockedPoolUrls().catch(() => [] as string[]),
+}
+
+export function buildAdminLinks(product: string, needs: readonly LinkNeed[] = ALL_NEEDS): Promise<BuiltLinks> {
+  const key = [...needs].sort().join(',')
+  return cached(`adminLinks:${product}:${key}`, TTL.build, () => buildAdminLinksUncached(product, new Set(needs)))
+}
+
+async function buildAdminLinksUncached(product: string, needs: Set<LinkNeed>): Promise<BuiltLinks> {
+  const opt = <T,>(n: LinkNeed, f: () => Promise<T>, empty: T): Promise<T> =>
+    needs.has(n) ? f().catch(() => empty) : Promise.resolve(empty)
+  // The whole-table reads start together, and only the ones this build needs.
+  const [
+    [videos, unrelatedCounts, blockedChannelCounts, effective, blockedPool],
+    clicksByProduct,
+    titles,
+    ourByUrl,
+    coverage,
+    categories,
+    bios,
+    linkStats,
+    ratioHits,
+  ] = await Promise.all([
+    Promise.all([
+      loadVideosJson().catch(() => []),
+      getUnrelatedCountsByUrl().catch(() => ({}) as Record<string, number>),
+      getBlockedChannelCounts().catch(() => ({}) as Record<string, number>),
+      getEffectivePlatformLimits().catch(() => ({ retirePlatforms: new Set<string>() })),
+      // Blocked FOR THIS LINK'S GENRE: what the serve paths withhold. The any-genre
+      // list above is for the channel counts.
+      getBlockedPoolUrls().catch(() => [] as string[]),
+    ]),
+    opt('clicks', getClickCountsByProductAndUrl, {} as Record<string, Record<string, number>>),
+    opt('titles', getLinkTitles, {} as Record<string, string>),
+    opt('ours', getProductCommentCountsByUrl, {} as Record<string, Record<string, number>>),
+    opt('ours', getScanCoverage, {} as Record<string, ScanCoverage>),
+    opt('categories', getLinkCategories, {} as Record<string, string>),
+    opt('bios', getChannelBios, {} as Record<string, string>),
+    opt('stats', getLinkStats, {} as Record<string, LinkStat>),
+    opt('ratio', ratioRetiredHits, null as Set<string> | null),
   ])
-  // What the extraction found on each link, per product. Fetched for the whole
-  // pool in one query rather than per row: the table renders thousands of rows
-  // and a query each would be thousands of round trips.
-  const ourByUrl = await getProductCommentCountsByUrl().catch(
-    () => ({}) as Record<string, Record<string, number>>
-  )
-  // Which links have been LOOKED AT. A link read and found clean writes no
-  // product rows at all, so without this it is indistinguishable from one nobody
-  // has extracted — and "we checked, it is clean" is the most useful thing the
-  // column can say.
-  const coverage = await getScanCoverage().catch(
-    () => ({}) as Record<string, ScanCoverage>
-  )
-  // The audience each link was sorted into. Shown in place of the search
-  // keyword: which viewers a link reaches decides what comment it should get,
-  // and the keyword it was scraped under no longer tells anyone much.
-  const categories = await getLinkCategories().catch(() => ({}) as Record<string, string>)
-  // Channel bios, by bare handle. Only ~4k channels have one, so most links
-  // carry '' here and simply never match a bio search.
-  const bios = await getChannelBios().catch(() => ({}) as Record<string, string>)
-  // The same set the feeds subtract (any genre; TikTok only).
-  const ratioRetired = await ourRatioRetiredSet(videos as { url?: unknown; platform?: unknown }[]).catch(
-    () => new Set<string>()
-  )
-  // Refreshed engagement counts live in their own table; fold them onto the pool
-  // rows before anything reads like_count, so the table, the retire threshold and
-  // the cluster scores all see the same number.
-  const linkStats = await getLinkStats().catch(() => ({}) as Record<string, LinkStat>)
-  overlayStats(videos as unknown as { url?: unknown }[], linkStats)
+  const ratioRetired = new Set<string>()
+  if (ratioHits) {
+    for (const v of videos as { url?: unknown; platform?: unknown }[]) {
+      const url = String(v.url ?? '')
+      if (url && String(v.platform ?? '') === 'tiktok' && ratioHits.has(url)) ratioRetired.add(url)
+    }
+  }
+  if (needs.has('stats')) overlayStats(videos as unknown as { url?: unknown }[], linkStats)
   const blockedSet = new Set(blockedPool)
   const productKeys = Object.keys(clicksByProduct)
   const products = Array.from(new Set([...PRODUCTS, ...productKeys].filter(Boolean))) as string[]
-  const active = product && productKeys.includes(product) ? product : product || products[0] || ''
+  const active = product || products[0] || ''
 
   // Clicks for a URL, scoped to the selected product — retirement is per product,
   // so "clicked by" always means "by users of this product".
@@ -512,7 +545,11 @@ async function buildAdminLinksUncached(product: string): Promise<{
     chanStats.set(ch, acc)
   }
   for (const l of rows) if (!l.blocked) bump(channelOf(l.url), 'active')
-  for (const u of blockedUrls) bump(channelOf(u), 'blocked')
+  for (const [ch, n] of Object.entries(blockedChannelCounts)) {
+    const acc = chanStats.get(ch) ?? { active: 0, blocked: 0 }
+    acc.blocked += n
+    chanStats.set(ch, acc)
+  }
   for (const l of rows) {
     const st = chanStats.get(channelOf(l.url) ?? '')
     const tot = st ? st.active + st.blocked : 0
@@ -525,14 +562,14 @@ async function buildAdminLinksUncached(product: string): Promise<{
   const counts: LinkCounts = {
     total: rows.length,
     byPlatform: {},
-    retired: 0,
+    retired: needs.has('clicks') && needs.has('stats') && needs.has('ratio') ? 0 : null,
     unrelated: 0,
     blocked: 0,
     dateOnly: 0,
   }
   for (const l of rows) {
     counts.byPlatform[l.platform] = (counts.byPlatform[l.platform] ?? 0) + 1
-    if (l.ratioRetired || (retireSet.has(l.platform) && l.clicks >= l.retireAt)) counts.retired++
+    if (counts.retired !== null && (l.ratioRetired || (retireSet.has(l.platform) && l.clicks >= l.retireAt))) counts.retired++
     if (l.unrelated > 0) counts.unrelated++
     if (l.blocked) counts.blocked++
     else if (l.date_only) counts.dateOnly++
@@ -862,4 +899,57 @@ export function sortAdminLinks(rows: AdminLinkRow[], qy: LinkQuery): AdminLinkRo
         : l.clicks
   const dir = qy.sortDir === 'asc' ? 1 : -1
   return [...rows].sort((a, b) => (val(a) - val(b)) * dir)
+}
+
+
+/**
+ * Fill in, for ONE WINDOW of rows, the columns whose tables were not loaded whole
+ * (`have` = what the build did load). One lookup by URL per table. Returns copies:
+ * the built rows are cached and shared.
+ */
+export async function hydrateAdminLinks(
+  rows: AdminLinkRow[],
+  product: string,
+  have: ReadonlySet<LinkNeed>,
+  retirePlatforms: readonly string[]
+): Promise<AdminLinkRow[]> {
+  if (rows.length === 0) return rows
+  const urls = rows.map((r) => r.url)
+  const handles = Array.from(new Set(rows.map((r) => r.channel).filter(Boolean)))
+  const none = <T,>(v: T) => Promise.resolve(v)
+  const [clicks, titles, ours, cover, cats, bios, stats, ratio] = await Promise.all([
+    have.has('clicks') ? none(null) : getClickCountsForUrls(urls).catch(() => ({}) as Record<string, Record<string, number>>),
+    have.has('titles') ? none(null) : getLinkTitlesForUrls(urls).catch(() => ({}) as Record<string, string>),
+    have.has('ours') ? none(null) : getProductCommentCountsForUrls(urls).catch(() => ({}) as Record<string, Record<string, number>>),
+    have.has('ours') ? none(null) : getScanCoverageForUrls(urls).catch(() => ({}) as Record<string, ScanCoverage>),
+    have.has('categories') ? none(null) : getLinkCategoriesFor(urls).catch(() => ({}) as Record<string, string>),
+    have.has('bios') ? none(null) : getChannelBiosForHandles(handles).catch(() => ({}) as Record<string, string>),
+    have.has('stats') ? none(null) : getLinkStatsForUrls(urls).catch(() => ({}) as Record<string, LinkStat>),
+    have.has('ratio') ? none(null) : getRatioRetiredAmong(urls).catch(() => new Set<string>()),
+  ])
+  const active = product || PRODUCTS[0] || ''
+  return rows.map((r) => {
+    const o: AdminLinkRow = { ...r }
+    if (clicks) o.clicks = clicks[active]?.[r.url] ?? 0
+    if (titles) o.title = titles[r.url] ?? ''
+    if (ours && cover) {
+      o.ourComments = ours[r.url] ?? (cover[r.url] ? {} : null)
+      o.scanRead = cover[r.url]?.read ?? null
+      o.scanTotal = cover[r.url]?.total ?? null
+      o.scanComplete = cover[r.url]?.complete ?? false
+    }
+    if (cats) o.category = cats[r.url] ?? ''
+    if (bios) o.bio = r.channel ? bios[r.channel] ?? '' : ''
+    if (stats) {
+      const st = stats[r.url]
+      if (st) {
+        if (st.hearts !== null) { o.like_count = st.hearts; o.retireAt = retireThreshold(r.platform, st.hearts) }
+        if (st.views !== null) o.views = st.views > 0 ? st.views : null
+        o.statsAt = st.fetchedAt
+      }
+      o.isPhoto = isPhotoLink(r.url, st?.isPhoto ?? null)
+    }
+    if (ratio) o.ratioRetired = r.platform === 'tiktok' && ratio.has(r.url)
+    return o
+  })
 }

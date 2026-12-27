@@ -68,7 +68,8 @@ export default function PriorityServe({ genre }: { genre?: string } = {}) {
       .catch(() => {})
   }, [])
 
-  async function save(next: Setting) {
+  // keepDraft: a switch was flipped, so an unsaved reorder / tries edit stays as typed.
+  async function save(next: Setting, keepDraft = false) {
     setBusy(true)
     setErr('')
     setNote('')
@@ -84,7 +85,9 @@ export default function PriorityServe({ genre }: { genre?: string } = {}) {
         return
       }
       setSaved(d.setting)
-      setDraft(d.setting)
+      setDraft((prev) =>
+        keepDraft && prev ? { ...prev, enabled: d.setting.enabled, blockExhausted: d.setting.blockExhausted } : d.setting
+      )
       if (d.blockedCounts) setBlockedCounts(d.blockedCounts)
       setNote('Saved — serving follows it within a minute or two.')
     } catch {
@@ -173,7 +176,7 @@ export default function PriorityServe({ genre }: { genre?: string } = {}) {
           <div className="flex flex-wrap items-center gap-3 text-xs text-zinc-300">
             <button
               type="button"
-              onClick={() => void save({ ...saved, enabled: !saved.enabled })}
+              onClick={() => void save({ ...saved, enabled: !saved.enabled }, true)}
               disabled={busy}
               className={`rounded-lg px-3 py-1 border disabled:opacity-40 ${
                 saved.enabled
@@ -289,10 +292,13 @@ export default function PriorityServe({ genre }: { genre?: string } = {}) {
                       checked={saved.blockExhausted?.[g] === true}
                       disabled={busy}
                       onChange={(e) =>
-                        void save({
-                          ...saved,
-                          blockExhausted: { ...(saved.blockExhausted ?? {}), [g]: e.target.checked },
-                        })
+                        void save(
+                          {
+                            ...saved,
+                            blockExhausted: { ...(saved.blockExhausted ?? {}), [g]: e.target.checked },
+                          },
+                          true
+                        )
                       }
                       className="accent-rose-500"
                     />

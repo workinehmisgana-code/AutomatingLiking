@@ -91,7 +91,16 @@ export default function GuideVideosAdmin({ videos }: { videos: GuideVideo[] }) {
     })
     const d = await res.json().catch(() => ({}))
     if (!res.ok) return setErr(d?.error || 'Could not save that.')
-    if (Array.isArray(d.videos)) setList(d.videos as GuideVideo[])
+    // Keep what is typed in the title / note boxes: a slower earlier save must not put
+    // its older text back over what is being typed now.
+    if (Array.isArray(d.videos)) {
+      setList((prev) =>
+        (d.videos as GuideVideo[]).map((sv) => {
+          const local = prev.find((x) => x.id === sv.id)
+          return local ? { ...sv, title: local.title, note: local.note } : sv
+        })
+      )
+    }
     router.refresh()
   }
 

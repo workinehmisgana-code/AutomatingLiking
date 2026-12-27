@@ -16,9 +16,9 @@ import {
 import { canonicaliseMention } from './commentGen'
 import { pickForLink } from './commentStyleSig'
 import { COMMENT_WORD_MIN, COMMENT_WORD_MAX, DEFAULT_TOP_LIST, DEFAULT_COMMENT_STYLE } from './config'
-import { getFreshCategoryComments } from './commentGen'
+import { getFreshCategoryComments, agreeLinesFor } from './commentGen'
 import { cached } from './poolCache'
-import { productsWithComments } from './db'
+import { productsWithComments, getVoiceOrder, getCategoryComments } from './db'
 import {
   CLICK_PLATFORMS as PLATFORMS,
   GENRES,
@@ -396,9 +396,37 @@ async function serveFromBank(
       comments: [] as string[],
       generatedAt: null,
     }))
-    const clean = comments.map((c: string) => String(c || '').trim()).filter(Boolean)
+    let clean = comments.map((c: string) => String(c || '').trim()).filter(Boolean)
     if (clean.length === 0) continue
     const { found, served } = await onLink(product)
+    // VOICE ORDER. With an order set, each user of the link gets the next voice in
+    // it: the link's count of our comments (verified + handed out) says whose turn
+    // it is, so the voices take turns on one link. A voice with no lines, or the
+    // agree voice on a link with none of ours yet, is skipped to the next one.
+    if (url) {
+      const vorder = await getVoiceOrder(product).catch(() => [])
+      if (vorder.length > 0) {
+        const row = await getCategoryComments(product, category).catch(() => null)
+        const bank = new Set(clean)
+        const turn = found.length + served.length
+        for (let i = 0; i < vorder.length; i++) {
+          const v = vorder[(turn + i) % vorder.length]
+          if (v === 'agree' && turn === 0) continue
+          const lines = (row?.byVoice?.[v] ?? []).map((c: string) => String(c || '').trim()).filter((c: string) => c && bank.has(c))
+          if (lines.length > 0) { clean = lines; break }
+        }
+      }
+    }
+    // The agree voice replies to an EARLIER COMMENT of ours, so it is served only
+    // under a video that already carries one (verified, or handed out): without one
+    // it would be agreeing with nothing.
+    if (url && found.length === 0 && served.length === 0) {
+      const agree = await agreeLinesFor(product, category)
+      if (agree.size > 0) {
+        const rest = clean.filter((c) => !agree.has(c))
+        if (rest.length > 0) clean = rest
+      }
+    }
     const chosen = pickForLink(clean.map((text) => ({ text })), product, found, served, ignore)
     return { product, comment: chosen?.pick.text ?? clean[Math.floor(Math.random() * clean.length)], category }
   }

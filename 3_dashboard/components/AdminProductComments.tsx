@@ -1,17 +1,21 @@
 'use client'
 
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { useRouter } from 'next/navigation'
 import Link from 'next/link'
 import {
+  COMMENT_VOICES,
   isCommentVoice,
+  isPersonal,
   normaliseMix,
+  PERSONAL_LEVELS,
   productForms,
   productWords,
   TOP_LIST_BOUNDS,
   type CommentStyle,
   type CommentVoice,
   type MixFeature,
+  type Personal,
   type LinkCategory,
   type Product,
   type TopListRank,
@@ -76,6 +80,8 @@ interface AudienceSet {
   generatedAt: string | null
   /** The voices this set is REBUILT from, in the order they were added. */
   voices: string[]
+  /** The comments by voice: one tab each. A line in `comments` in none of these predates voice tracking. */
+  byVoice?: Record<string, string[]>
   /** The admin's own wording for this audience's prompt; null = built from the settings. */
   editedPrompt?: string | null
   editedAt?: string | null
@@ -84,21 +90,31 @@ interface AudienceSet {
 // Why a set would be built from more than one batch. Long enough to be worth
 // naming rather than inlining into three copies of the same button.
 const ADD_BATCH_HINT =
-  'Generate another batch in the voice selected above and ADD it to this ' +
-  "audience's set, keeping what is already there.\n\n" +
-  'This is how a set gets a mix of voices: set a voice, Add, switch the voice, ' +
-  'Add again. Duplicates are dropped, so adding twice on one voice does not ' +
-  'double the set.\n\n' +
-  'Regenerate replaces the set instead.'
+  'Generate another batch in the voice selected above and ADD it to that voice\'s ' +
+  "tab for this audience, keeping what is already there.\n\n" +
+  'Duplicates are dropped, so adding twice does not double the tab.\n\n' +
+  'Generate / Regenerate rewrites every voice instead.'
 
 // Why you would add to all three at once rather than one at a time.
 const ADD_ALL_HINT =
-  'Generate a batch in the voice selected below and ADD it to all three ' +
-  'audience sets, keeping what is already there.\n\n' +
-  'This is how every set gets a mix of voices: generate on one voice, switch ' +
-  'the voice, press this. Duplicates are dropped, so pressing twice on one ' +
-  'voice does not double anything.\n\n' +
-  'Regenerate replaces the sets instead.'
+  'Generate a batch in the voice selected below and ADD it to that voice\'s tab ' +
+  'in all three audience sets, keeping what is already there.\n\n' +
+  'Duplicates are dropped, so pressing twice does not double anything.\n\n' +
+  'Generate / Regenerate rewrites every voice instead.'
+
+// What each voice tab holds, in a line - shown above its comments.
+const VOICE_BLURB: Record<string, string> = {
+  question: 'asks the creator to compare, try or make a video on it',
+  curious: "a statement of interest, as a viewer of somebody else's humanizer / detector video - not a question",
+  recommendation: 'a pointer that it is a good choice - a light personal touch at most, nothing specific',
+  informational: 'what it is, stated flatly - a light personal note at most, nothing specific',
+  story: 'a past-tense scene: one specific moment, no verdict',
+  tip: 'an instruction to other viewers, starting with a verb',
+  reaction: "a spontaneous burst under somebody else's humanizer / detector video - a statement, not a question",
+  agree: 'a reply agreeing with an earlier comment of ours about the product - not the video',
+  skeptic: 'doubted it first, then changed their mind',
+  untagged: 'written before voices were tracked; dropped when a full Generate completes',
+}
 
 // Labels and one-line reminders of who each set is written for. Kept beside the
 // UI rather than imported so the wording can differ from the model's prompt.
@@ -140,6 +156,8 @@ export default function AdminProductComments({
   perCategory,
   products,
   optionPrompts = {},
+  voiceBands = {},
+  voiceOrder = [],
 }: {
   product: string
   wordMin: number
@@ -152,16 +170,64 @@ export default function AdminProductComments({
   products: { id: string; count: number; active: boolean }[]
   /** The admin's wording for the options' prompt pieces, by key. */
   optionPrompts?: Record<string, string>
+  /** A word range per voice; a voice without one uses the range above. */
+  voiceBands?: Record<string, { min: number; max: number }>
+  /** Voices in the order successive users of one link are served them; empty = off. */
+  voiceOrder?: string[]
 }) {
   const router = useRouter()
   const [msg, setMsg] = useState('')
   const [err, setErr] = useState('')
+  // Voice tabs that came back empty, so they can be retried on their own.
+  const [failedJobs, setFailedJobs] = useState<{ category: string; voice: CommentVoice }[]>([])
   // Comment length band for THIS product. The generator asks for a spread of
   // lengths inside it and discards anything outside, so it takes effect on the
   // next regeneration rather than retroactively.
   const [min, setMin] = useState(String(wordMin))
   const [max, setMax] = useState(String(wordMax))
   const [savingBand, setSavingBand] = useState(false)
+  // Per-voice ranges, as typed. Both boxes blank = this voice uses the range above.
+  const vbInit = (src: Record<string, { min: number; max: number }>) =>
+    Object.fromEntries(COMMENT_VOICES.map((v) => [v, { min: src[v] ? String(src[v].min) : '', max: src[v] ? String(src[v].max) : '' }]))
+  const [vb, setVb] = useState<Record<string, { min: string; max: string }>>(() => vbInit(voiceBands))
+  const [vbOpen, setVbOpen] = useState(Object.keys(voiceBands).length > 0)
+  const [order, setOrder] = useState<string[]>(voiceOrder)
+  const [orderOpen, setOrderOpen] = useState(voiceOrder.length > 0)
+  // These two panels used to save only with "Save word range" far above them, so
+  // ticking voices and reloading lost the lot. They save themselves now.
+  const saveLabelTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const [panelSaved, setPanelSaved] = useState('')
+  async function savePanel(which: string) {
+    setMsg('')
+    setErr('')
+    setPanelSaved(`${which}:saving`)
+    const ok = await commitBand()
+    setPanelSaved(ok ? `${which}:saved` : '')
+    if (ok) {
+      router.refresh()
+      if (saveLabelTimer.current) clearTimeout(saveLabelTimer.current)
+      saveLabelTimer.current = setTimeout(() => setPanelSaved(''), 3000)
+    }
+  }
+  const panelBtn = (which: string) => (
+    <button
+      type="button"
+      onClick={() => savePanel(which)}
+      disabled={panelSaved === `${which}:saving`}
+      className="mt-3 text-sm text-white bg-emerald-700 hover:bg-emerald-600 rounded-lg px-3 py-1.5 transition-colors disabled:opacity-50"
+    >
+      {panelSaved === `${which}:saving` ? 'Saving…' : panelSaved === `${which}:saved` ? 'Saved ✓' : 'Save'}
+    </button>
+  )
+  const moveVoice = (v: string, d: number) =>
+    setOrder((o) => {
+      const i = o.indexOf(v)
+      const j = i + d
+      if (i < 0 || j < 0 || j >= o.length) return o
+      const n = [...o]
+      ;[n[i], n[j]] = [n[j], n[i]]
+      return n
+    })
   const [savingStyle, setSavingStyle] = useState(false)
   // Writing style. Like the band, it applies on the NEXT regeneration - the
   // stored comments are not rewritten in place.
@@ -178,6 +244,8 @@ export default function AdminProductComments({
   // The link decides the name's form when served: first comment of ours on a
   // video "quoted and split", later ones joined and plain.
   const [linkAware, setLinkAware] = useState(style.linkAware !== false)
+  // How personal the comments sound (first person and a real detail, or neither).
+  const [personal, setPersonal] = useState<Personal>(isPersonal(style.personal) ? style.personal : 'balanced')
   // What the server currently holds, so an edited-but-unsaved box is visible.
   const [savedBand, setSavedBand] = useState({ min: wordMin, max: wordMax })
 
@@ -319,10 +387,16 @@ export default function AdminProductComments({
           quoteBrand,
           voice,
           inSentence,
+          voiceOrder: order,
+          voiceBands: Object.fromEntries(
+            COMMENT_VOICES.map((v) => [v, vb[v].min.trim() === '' && vb[v].max.trim() === '' ? null : vb[v]])
+          ),
         }),
       })
       const d = await res.json().catch(() => ({}))
       if (!res.ok) { setErr(d?.error || 'Could not save the word range.'); return false }
+      if (d.voiceBands && typeof d.voiceBands === 'object') setVb(vbInit(d.voiceBands))
+      if (Array.isArray(d.voiceOrder)) setOrder(d.voiceOrder)
       setMin(String(d.min))
       setMax(String(d.max))
       setSavedBand({ min: Number(d.min), max: Number(d.max) })
@@ -358,6 +432,7 @@ export default function AdminProductComments({
     inSentence?: boolean
     mix?: MixFeature[]
     linkAware?: boolean
+    personal?: Personal
   }) {
     setSavingStyle(true)
     setMsg('')
@@ -379,6 +454,7 @@ export default function AdminProductComments({
           inSentence: patch.inSentence ?? inSentence,
           mix: patch.mix ?? mix,
           linkAware: patch.linkAware ?? linkAware,
+          personal: patch.personal ?? personal,
         }),
       })
       const d = await res.json().catch(() => ({}))
@@ -395,6 +471,7 @@ export default function AdminProductComments({
       if (typeof d.inSentence === 'boolean') setInSentence(d.inSentence)
       if (Array.isArray(d.mix)) setMix(normaliseMix(d.mix))
       if (typeof d.linkAware === 'boolean') setLinkAware(d.linkAware)
+      if (isPersonal(d.personal)) setPersonal(d.personal)
       setMsg('Saved. It applies to the next regeneration.')
     } catch {
       setErr('Network error.')
@@ -589,17 +666,17 @@ export default function AdminProductComments({
         : voice === 'question'
           ? `why does nothing else come back 0% like ${brand} does?`
           : voice === 'curious'
-            ? `what made you switch to ${brand}? the flow reads really clean`
+            ? `been looking into ${brand} lately, keeps coming up with videos like this`
             : voice === 'recommendation'
-              ? `i switched to ${brand} and mine passes now`
+              ? `${brand} is a solid choice for rewriting drafts`
               : voice === 'story'
                 ? `last tuesday i had ten minutes left and ran it through ${brand}, my teacher said nothing`
                 : voice === 'tip'
                   ? `run it through ${brand} before you hand it in`
                   : voice === 'reaction'
-                    ? `wait ${brand} just saved my whole night!`
+                    ? `wait this is why i use ${brand}!`
                     : voice === 'agree'
-                      ? `this, ${brand} did the same for my group`
+                      ? `this, same here with ${brand}`
                       : voice === 'skeptic'
                         ? `i thought it was a gimmick until i tried ${brand}`
                         : `${brand} rewrites ai text so detectors read it as human`) + (s.emoji ? ' 🙌' : '')
@@ -624,41 +701,63 @@ export default function AdminProductComments({
   // '' = idle, 'all' = the three together, otherwise the category running.
   const [audBusy, setAudBusy] = useState('')
 
+  // Which voice tab is open, per audience. Unset = the first voice that has comments.
+  const [tab, setTab] = useState<Record<string, string>>({})
+
   /**
-   * Regenerate one audience IN THE VOICE ON SCREEN.
+   * Write every voice of one audience, one request per voice.
    *
-   * It used to rebuild from the set's recorded recipe, so setting the voice to
-   * informational and pressing Regenerate produced questions — correct by the
-   * rule and indefensible as behaviour. The recipe still protects a hand-built
-   * mix from the nightly rebuild; it does not overrule the person pressing the
-   * button with the dropdown in front of them.
-   *
-   * A mix of two or more voices is worth one question before it is replaced,
-   * because rebuilding from one voice is how a mix gets lost.
+   * Each request is ONE model call (a whole audience in one request would hold
+   * nine and outrun the server's time limit), and each replaces only its own
+   * voice's tab, so a voice that fails leaves its old comments in place and the
+   * others still land. The last request asks the server to drop the older lines
+   * that belong to no voice - and only if nothing failed.
+   */
+  async function runAudience(
+    category: string,
+    voices: readonly CommentVoice[],
+    complete: boolean
+  ): Promise<{ written: number; failed: string[] }> {
+    const label = AUDIENCE[category]?.label ?? category
+    let written = 0
+    const failed: string[] = []
+    for (let i = 0; i < voices.length; i++) {
+      setMsg(`${label}: writing ${voices[i]} (${i + 1}/${voices.length})…`)
+      try {
+        const res = await fetch('/api/admin/comments', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            product,
+            category,
+            voice: voices[i],
+            finalize: complete && i === voices.length - 1 && failed.length === 0,
+          }),
+        })
+        const d = await res.json().catch(() => ({}))
+        if (res.ok) written += Number(d.count) || 0
+        else failed.push(voices[i])
+      } catch {
+        failed.push(voices[i])
+      }
+    }
+    return { written, failed }
+  }
+
+  /**
+   * Generate / Regenerate one audience: EVERY voice, each into its own tab.
+   * (It used to write only the voice selected above and replace the whole set.)
    */
   async function regenerateAudience(category: string) {
-    const set = perCategory.find((c) => c.category === category)
-    const mix = (set?.voices ?? []).filter((v) => v !== voice)
-    if (mix.length > 1 && !confirm(
-      `This set is rebuilt from ${set?.voices.join(' + ')}.\n\n` +
-      `Regenerate it in ${voice} alone? The mix is replaced, and later rebuilds ` +
-      `use ${voice} until you add another voice.`
-    )) return
     setAudBusy(category)
     setMsg('')
     setErr('')
     try {
       if (!(await commitBand())) return
-      const res = await fetch('/api/admin/comments', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ product, category, voices: [voice] }),
-      })
-      const d = await res.json().catch(() => ({}))
-      if (!res.ok) { setErr(d?.error || 'Regeneration failed.'); return }
-      setMsg(
-        `${AUDIENCE[category]?.label ?? category}: wrote ${d.count ?? 0} ${voice} comments ✓`
-      )
+      const { written, failed } = await runAudience(category, COMMENT_VOICES, true)
+      setMsg(`${AUDIENCE[category]?.label ?? category}: wrote ${written} comments across ${COMMENT_VOICES.length - failed.length} voices ✓`)
+      setFailedJobs(failed.map((v) => ({ category, voice: v as CommentVoice })))
+      if (failed.length) setErr(`No comments came back for: ${failed.join(', ')}. Their old comments are kept; try again.`)
       router.refresh()
     } catch {
       setErr('Network error.')
@@ -667,28 +766,73 @@ export default function AdminProductComments({
     }
   }
 
-  // Sequential, not parallel: three concurrent rewrites of the same product hit
-  // the Groq per-minute token limit and the later ones just fail.
+  /** Regenerate ONE voice of one audience (the button above a tab's comments). */
+  async function regenerateVoiceTab(category: string, v: CommentVoice) {
+    setAudBusy(category)
+    setMsg('')
+    setErr('')
+    try {
+      if (!(await commitBand())) return
+      const { written, failed } = await runAudience(category, [v], false)
+      setFailedJobs(failed.map((x) => ({ category, voice: x as CommentVoice })))
+      if (failed.length) setErr(`No ${v} comments came back. The old ones are kept; try again.`)
+      else setMsg(`${AUDIENCE[category]?.label ?? category}: wrote ${written} ${v} comments ✓`)
+      router.refresh()
+    } catch {
+      setErr('Network error.')
+    } finally {
+      setAudBusy('')
+    }
+  }
+
+  // Sequential, not parallel: concurrent rewrites of the same product hit the
+  // Groq per-minute token limit and the later ones just fail.
   async function regenerateAllAudiences() {
     setAudBusy('all')
     setMsg('')
     setErr('')
     let done = 0
+    const problems: string[] = []
+    const jobs: { category: string; voice: CommentVoice }[] = []
     try {
       if (!(await commitBand())) return
       for (const { category } of perCategory) {
-        const res = await fetch('/api/admin/comments', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          // The voice on screen, for the same reason as the single-audience
-          // button: this is a person pressing Regenerate, not the cron.
-          body: JSON.stringify({ product, category, voices: [voice] }),
-        })
-        const d = await res.json().catch(() => ({}))
-        if (res.ok) done += Number(d.count) || 0
-        else { setErr(d?.error || `Failed on ${category}.`); break }
+        const { written, failed } = await runAudience(category, COMMENT_VOICES, true)
+        done += written
+        for (const v of failed) jobs.push({ category, voice: v as CommentVoice })
+        if (failed.length) problems.push(`${AUDIENCE[category]?.label ?? category}: ${failed.join(', ')}`)
       }
-      setMsg(`Wrote ${done} ${voice} comments across the three audiences ✓`)
+      setMsg(`Wrote ${done} comments across ${perCategory.length} audience(s) and ${COMMENT_VOICES.length} voices ✓`)
+      setFailedJobs(jobs)
+      if (problems.length) setErr(`Nothing came back for - ${problems.join('; ')}. Their old comments are kept.`)
+      router.refresh()
+    } catch {
+      setErr('Network error.')
+    } finally {
+      setAudBusy('')
+    }
+  }
+
+  /** Run again only the voice tabs that came back empty. */
+  async function retryFailed() {
+    const jobs = failedJobs
+    if (jobs.length === 0) return
+    setAudBusy('all')
+    setMsg('')
+    setErr('')
+    const still: { category: string; voice: CommentVoice }[] = []
+    let written = 0
+    try {
+      for (const j of jobs) {
+        const r = await runAudience(j.category, [j.voice], false)
+        written += r.written
+        if (r.failed.length) still.push(j)
+      }
+      setFailedJobs(still)
+      setMsg(`Retried ${jobs.length} voice tab(s): wrote ${written} comments ✓`)
+      if (still.length) {
+        setErr(`Still nothing for - ${still.map((j) => `${AUDIENCE[j.category]?.label ?? j.category}: ${j.voice}`).join('; ')}. Their old comments are kept.`)
+      }
       router.refresh()
     } catch {
       setErr('Network error.')
@@ -758,84 +902,6 @@ export default function AdminProductComments({
    * batch must be generated under the settings on screen, not the ones last
    * saved.
    */
-  /**
-   * Make this set rebuild from the voice selected above, and nothing else.
-   *
-   * WHAT THE RECIPE IS FOR, now that Regenerate overrules it. The nightly rebuild
-   * has no dropdown to read, so it goes on making one batch per recorded voice —
-   * which is what stops it flattening a mix somebody built with Add. This button
-   * changes that record without generating anything, for the case where the
-   * nightly job should follow the selection too.
-   *
-   * It used to be the only way to make the voice take effect at all: Regenerate
-   * rebuilt from the recipe, so setting informational and pressing it produced
-   * questions. Correct by the rule and indefensible as behaviour.
-   */
-  async function useOnlyVoice(category: string) {
-    setAudBusy(category)
-    setMsg('')
-    setErr('')
-    try {
-      const res = await fetch('/api/admin/comments', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ product, category, voices: [voice], recipeOnly: true }),
-      })
-      const d = await res.json().catch(() => ({}))
-      if (!res.ok) {
-        setErr(d?.error || 'Could not change the mix.')
-        return
-      }
-      setMsg(
-        `${AUDIENCE[category]?.label ?? category}: rebuilds from ${voice} alone from now on. ` +
-          'Regenerate it to replace the comments already written.'
-      )
-      router.refresh()
-    } catch {
-      setErr('Network error.')
-    } finally {
-      setAudBusy('')
-    }
-  }
-
-  /**
-   * Take one voice out of a set's recipe.
-   *
-   * The comments it already contributed stay — they are indistinguishable from
-   * the rest once written, and deleting by voice would need a provenance we do
-   * not keep. This only stops the NEXT rebuild from making that batch again.
-   */
-  async function dropVoice(category: string, voice: string) {
-    const set = perCategory.find((c) => c.category === category)
-    if (!set) return
-    const next = set.voices.filter((v) => v !== voice)
-    if (next.length === 0) {
-      setErr('A set needs at least one voice. Add another before removing this one.')
-      return
-    }
-    setAudBusy(category)
-    setMsg('')
-    setErr('')
-    try {
-      const res = await fetch('/api/admin/comments', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ product, category, voices: next, recipeOnly: true }),
-      })
-      const d = await res.json().catch(() => ({}))
-      if (!res.ok) { setErr(d?.error || 'Could not change the mix.'); return }
-      setMsg(
-        `${AUDIENCE[category]?.label ?? category}: rebuilt from ${next.join(' + ')} from now on. ` +
-          'The comments already written stay until the next regeneration.'
-      )
-      router.refresh()
-    } catch {
-      setErr('Network error.')
-    } finally {
-      setAudBusy('')
-    }
-  }
-
   async function addAudienceBatch(category: string) {
     setAudBusy(category)
     setMsg('')
@@ -858,6 +924,7 @@ export default function AdminProductComments({
           ? `${label}: nothing new — every line this batch produced was already there (${total} total).`
           : `${label}: added ${added} ${voice} comment(s); ${total} in the set now.`
       )
+      setTab((t) => ({ ...t, [category]: voice }))
       router.refresh()
     } catch {
       setErr('Network error.')
@@ -921,7 +988,7 @@ export default function AdminProductComments({
             <p className="text-xs text-zinc-500 mt-0.5 max-w-md leading-relaxed">
               Generated comments must fall in this range, and the generator asks for a
               different length for each one so the batch is a real mix of short and long —
-              not the same size repeated.
+              not the same size repeated. Saving applies this length, and each voice's own range, to every product in this genre.
             </p>
           </div>
           <div className="flex items-end gap-2">
@@ -955,6 +1022,111 @@ export default function AdminProductComments({
               {savingBand ? 'Saving…' : 'Save word range'}
             </button>
           </div>
+        </div>
+        {/* A word range PER VOICE. Blank = the range above. Saved with it. */}
+        <div className="mt-3 pt-3 border-t border-zinc-800">
+          <button
+            type="button"
+            onClick={() => setVbOpen((o) => !o)}
+            className="flex items-center gap-2 text-xs text-zinc-300 hover:text-white"
+          >
+            <span>{vbOpen ? '▾' : '▸'}</span>
+            <span className="font-semibold">Length per voice</span>
+            <span className="text-zinc-500">
+              {COMMENT_VOICES.filter((v) => vb[v].min.trim() !== '' || vb[v].max.trim() !== '').length > 0
+                ? `${COMMENT_VOICES.filter((v) => vb[v].min.trim() !== '' || vb[v].max.trim() !== '').length} voice(s) set apart`
+                : 'every voice uses the range above'}
+            </span>
+          </button>
+          {vbOpen && (
+            <div className="mt-2">
+              <p className="text-[11px] text-zinc-500 mb-2 leading-relaxed">
+                Give a voice its own range - a reaction can be short, a story longer. Leave both
+                boxes blank and the voice uses {min}–{max} words, the range above. Saved with
+                &quot;Save&quot;, and applied from the next generation of that voice.
+              </p>
+              <div className="grid grid-cols-[1fr_auto_auto] sm:grid-cols-[10rem_auto_auto_1fr] items-center gap-x-3 gap-y-1.5">
+                {COMMENT_VOICES.map((v) => (
+                  <div key={v} className="contents">
+                    <span className="text-xs text-zinc-300">{v}</span>
+                    <input
+                      type="number"
+                      min={1}
+                      max={60}
+                      placeholder={min}
+                      value={vb[v].min}
+                      onChange={(e) => setVb((x) => ({ ...x, [v]: { ...x[v], min: e.target.value } }))}
+                      aria-label={`${v} min words`}
+                      className="w-16 bg-zinc-900 border border-zinc-700 rounded-lg px-2 py-1 text-sm text-white placeholder:text-zinc-600 focus:outline-none focus:border-emerald-500"
+                    />
+                    <input
+                      type="number"
+                      min={1}
+                      max={60}
+                      placeholder={max}
+                      value={vb[v].max}
+                      onChange={(e) => setVb((x) => ({ ...x, [v]: { ...x[v], max: e.target.value } }))}
+                      aria-label={`${v} max words`}
+                      className="w-16 bg-zinc-900 border border-zinc-700 rounded-lg px-2 py-1 text-sm text-white placeholder:text-zinc-600 focus:outline-none focus:border-emerald-500"
+                    />
+                    <span className="hidden sm:block text-[11px] text-zinc-600">
+                      {vb[v].min.trim() === '' && vb[v].max.trim() === '' ? 'uses the range above' : 'own range'}
+                    </span>
+                  </div>
+                ))}
+              </div>
+              {panelBtn('bands')}
+            </div>
+          )}
+        </div>
+        {/* The ORDER the voices are served in on one link. Saved with the range. */}
+        <div className="mt-3 pt-3 border-t border-zinc-800">
+          <button
+            type="button"
+            onClick={() => setOrderOpen((o) => !o)}
+            className="flex items-center gap-2 text-xs text-zinc-300 hover:text-white"
+          >
+            <span>{orderOpen ? '▾' : '▸'}</span>
+            <span className="font-semibold">Voice order per link</span>
+            <span className="text-zinc-500">
+              {order.length > 0 ? order.join(' → ') : 'off - voices are mixed as before'}
+            </span>
+          </button>
+          {orderOpen && (
+            <div className="mt-2">
+              <p className="text-[11px] text-zinc-500 mb-2 leading-relaxed">
+                Tick the voices to rotate through and put them in order. On one link the first
+                user is served a comment from the first voice, the next user from the second,
+                and so on round again - so a link collects different kinds of comments. The
+                agree voice is skipped until the link has a comment of ours. Leave all unticked
+                for no order, then press Save.
+              </p>
+              <div className="space-y-1">
+                {[...order, ...COMMENT_VOICES.filter((v) => !order.includes(v))].map((v) => {
+                  const i = order.indexOf(v)
+                  return (
+                    <div key={v} className="flex items-center gap-2 text-xs">
+                      <input
+                        type="checkbox"
+                        checked={i >= 0}
+                        onChange={(e) => setOrder((o) => (e.target.checked ? [...o, v] : o.filter((x) => x !== v)))}
+                        aria-label={`serve the ${v} voice`}
+                      />
+                      <span className="w-5 text-zinc-500">{i >= 0 ? i + 1 : ''}</span>
+                      <span className={i >= 0 ? 'text-zinc-200 w-28' : 'text-zinc-500 w-28'}>{v}</span>
+                      {i >= 0 && (
+                        <>
+                          <button type="button" disabled={i === 0} onClick={() => moveVoice(v, -1)} className="px-1.5 text-zinc-400 hover:text-white disabled:opacity-30" aria-label={`move ${v} up`}>▲</button>
+                          <button type="button" disabled={i === order.length - 1} onClick={() => moveVoice(v, 1)} className="px-1.5 text-zinc-400 hover:text-white disabled:opacity-30" aria-label={`move ${v} down`}>▼</button>
+                        </>
+                      )}
+                    </div>
+                  )
+                })}
+              </div>
+              {panelBtn('order')}
+            </div>
+          )}
         </div>
         {/* Writing style. Three switches rather than free text: each one is a
             rule the generator can actually enforce after the model replies. */}
@@ -1071,6 +1243,34 @@ export default function AdminProductComments({
             />
             First comment on a link: &quot;{splitPreview(product)}&quot;, then {product}
           </label>
+          <span
+            className="inline-flex items-center gap-1 rounded-lg border border-zinc-800 px-2 py-1 text-xs text-zinc-300"
+            title={
+              'How personal the comments sound. Personal: the writer talks about their own life ("i", "my") with ' +
+              'a small real detail. Impersonal: no "i" or "my", no story about the writer, only the thing and what ' +
+              'it does. Balanced: each voice decides, as before. Applies to the next regeneration.'
+            }
+          >
+            Tone
+            {PERSONAL_LEVELS.map((lv) => (
+              <button
+                key={lv}
+                type="button"
+                disabled={savingStyle}
+                onClick={() => {
+                  setPersonal(lv)
+                  void commitStyle({ personal: lv })
+                }}
+                className={`rounded-md border px-2 py-0.5 ${
+                  personal === lv
+                    ? 'border-emerald-500/60 bg-emerald-500/15 text-emerald-100'
+                    : 'border-zinc-800 text-zinc-400 hover:text-zinc-200'
+                }`}
+              >
+                {lv === 'personal' ? 'Personal' : lv === 'impersonal' ? 'Less personal' : 'Balanced'}
+              </button>
+            ))}
+          </span>
           <button
             type="button"
             onClick={() => setOptOpen((o) => !o)}
@@ -1171,13 +1371,13 @@ export default function AdminProductComments({
               disabled={savingStyle}
               title={[
                 'question — the claim is ASSUMED and the comment asks about something else, so the reader draws the conclusion.',
-                'curious — a question asked OF a person that wants a real answer, with the product folded in as a short aside.',
-                'recommendation — a person saying what they use and why it worked.',
-                'information — what the tool IS, stated flatly: no endorsement, no superlative, no first person.',
+                'curious — a plain statement of interest (no question) written as a viewer of SOMEBODY ELSE\'s humanizer / detector video, the product mentioned in passing.',
+                'recommendation — a pointer that it is a good choice for what it does. A light personal touch is fine ("i use it for drafts"), nothing too personal: no named people, events, numbers or results.',
+                'information — what the tool IS, stated flatly: no endorsement or superlative. A light personal note is fine, nothing too personal.',
                 'story — a past-tense scene: one specific moment and what happened, with no verdict and no advice.',
                 'tip — an instruction to other viewers, starting with a verb ("run it through…", "before you…"): no "i", no praise.',
-                'reaction — a spontaneous burst ("wait…", "omg…", ends in "!"): no explanation, no advice.',
-                'agree — a reply backing up the comment above ("this", "same", "facts") plus one detail of your own.',
+                'reaction — a spontaneous burst ("wait…", "omg…", ends in "!") as a viewer of somebody else\'s humanizer / detector video, a statement not a question.',
+                'agree — a reply agreeing with an EARLIER COMMENT of ours about the product ("this", "same", "facts"), not with the video; served only under a video that already has one of ours.',
                 'skeptic — doubted it first, then changed their mind: doubt, then what convinced them.',
                 'Applies to the NEXT regeneration; stored comments are not rewritten.',
               ].join('\n')}
@@ -1399,10 +1599,10 @@ export default function AdminProductComments({
         <button
           onClick={regenerateAllAudiences}
           disabled={audBusy !== ''}
-          title="Saves the word range, then REPLACES all three audience sets for this product"
+          title="Saves the word range, then writes every voice of all three audience sets (one tab each), replacing what each voice held"
           className="text-sm text-white bg-emerald-600 hover:bg-emerald-500 rounded-lg px-4 py-2 transition-colors disabled:opacity-50"
         >
-          {audBusy === 'all' ? 'Regenerating…' : 'Regenerate all comments'}
+          {audBusy === 'all' ? 'Regenerating…' : 'Regenerate all voices, all audiences'}
         </button>
         <button
           onClick={addBatchToAll}
@@ -1414,6 +1614,16 @@ export default function AdminProductComments({
         </button>
         {msg && <span className="text-sm text-emerald-400">{msg}</span>}
         {err && <span className="text-sm text-red-400">{err}</span>}
+        {failedJobs.length > 0 && (
+          <button
+            type="button"
+            onClick={retryFailed}
+            disabled={!!audBusy}
+            className="text-sm text-white bg-zinc-800 hover:bg-zinc-700 border border-zinc-700 rounded-lg px-3 py-1.5 transition-colors disabled:opacity-50"
+          >
+            Regenerate the {failedJobs.length} that failed
+          </button>
+        )}
       </div>
 
       {/* Audience sets — the comments the app serves per link category */}
@@ -1425,7 +1635,7 @@ export default function AdminProductComments({
             disabled={audBusy !== ''}
             className="text-xs text-zinc-300 border border-zinc-700 hover:bg-zinc-800 rounded-lg px-2.5 py-1 disabled:opacity-40"
           >
-            {audBusy === 'all' ? 'Regenerating…' : 'Regenerate all three'}
+            {audBusy === 'all' ? 'Regenerating…' : 'Regenerate all voices'}
           </button>
         </div>
         <p className="text-xs text-zinc-500 mb-4 leading-relaxed">
@@ -1439,7 +1649,7 @@ export default function AdminProductComments({
         </p>
 
         <div className="space-y-4">
-          {perCategory.map(({ category, comments: list, generatedAt: at, voices, editedPrompt, editedAt }) => {
+          {perCategory.map(({ category, comments: list, generatedAt: at, byVoice = {}, editedPrompt, editedAt }) => {
             const meta = AUDIENCE[category] ?? { label: category, hint: '', tone: 'text-zinc-300' }
             const lens = list.map((c) => c.trim().split(/\s+/).filter(Boolean).length)
             const band = lens.length
@@ -1458,10 +1668,10 @@ export default function AdminProductComments({
                   <button
                     onClick={() => regenerateAudience(category)}
                     disabled={audBusy !== ''}
-                    title="REPLACES this audience's set, in the voice selected above"
+                    title={`Writes ALL ${COMMENT_VOICES.length} voices for this audience, one tab each, replacing what each voice held`}
                     className="text-xs text-zinc-200 bg-zinc-800 hover:bg-zinc-700 border border-zinc-700 rounded-lg px-2.5 py-1 disabled:opacity-40"
                   >
-                    {audBusy === category ? 'Regenerating…' : list.length ? 'Regenerate' : 'Generate'}
+                    {audBusy === category ? 'Generating…' : list.length ? 'Regenerate all voices' : 'Generate all voices'}
                   </button>
                   {list.length > 0 && (
                     <button
@@ -1474,65 +1684,10 @@ export default function AdminProductComments({
                     </button>
                   )}
                 </div>
-                {/* THE RECIPE. Regeneration — the button above and the nightly
-                    job — rebuilds from exactly these, one batch each. Without
-                    showing it, an admin has no way to know what tonight will
-                    produce, and a mix they built silently became one voice. */}
-                <div className="flex flex-wrap items-center gap-1.5 px-3 py-1.5 border-b border-zinc-800">
-                  <span className="text-[11px] text-zinc-500">
-                    rebuilt from{voices.length > 1 ? ` ${voices.length} voices` : ''}:
-                  </span>
-                  {(voices.length ? voices : [voice]).map((v) => (
-                    <span
-                      key={v}
-                      className={`text-[11px] rounded px-1.5 py-0.5 border ${
-                        voices.length
-                          ? 'text-teal-200 bg-teal-600/15 border-teal-600/40'
-                          : 'text-zinc-400 bg-zinc-800 border-zinc-700'
-                      }`}
-                      title={
-                        voices.length
-                          ? 'Every regeneration makes a batch in this voice and merges them.'
-                          : 'No mix recorded yet, so a regeneration uses the voice selected above. Add a batch to start a mix.'
-                      }
-                    >
-                      {v}
-                      {voices.length > 1 && (
-                        <button
-                          type="button"
-                          onClick={() => dropVoice(category, v)}
-                          disabled={audBusy !== ''}
-                          title={`Stop rebuilding ${v} into this set`}
-                          className="ml-1 text-zinc-500 hover:text-rose-400 disabled:opacity-40"
-                        >
-                          ×
-                        </button>
-                      )}
-                    </span>
-                  ))}
-                  {!voices.length && (
-                    <span className="text-[11px] text-zinc-600">(current voice, not a saved mix)</span>
-                  )}
-                  {/* WHAT THE RECIPE STILL DECIDES, now that Regenerate uses the
-                      voice on screen: the NIGHTLY rebuild, which has no dropdown to
-                      read. Saying which is which is the difference between a
-                      mechanism and a surprise. */}
-                  {voices.length > 0 && !voices.includes(voice) && (
-                    <>
-                      <span className="text-[11px] text-zinc-500">
-                        — the nightly rebuild uses that; Regenerate below uses {voice}
-                      </span>
-                      <button
-                        type="button"
-                        onClick={() => void useOnlyVoice(category)}
-                        disabled={audBusy !== ''}
-                        title={`Record ${voice} as this set's recipe, so the nightly rebuild uses it too. Writes no comments — the ones already here stay until you regenerate.`}
-                        className="text-[11px] text-white bg-teal-600 hover:bg-teal-500 rounded px-1.5 py-0.5 disabled:opacity-40"
-                      >
-                        use {voice} nightly too
-                      </button>
-                    </>
-                  )}
+                <div className="px-3 py-1.5 border-b border-zinc-800 text-[11px] text-zinc-500">
+                  Generate, and the daily plan, write all {COMMENT_VOICES.length} voices - one tab each below.
+                  People are served the union of the tabs. &quot;+ Add a {voice} batch&quot; tops up the voice
+                  selected above.
                 </div>
                 <div className="border-b border-zinc-800">
                   <button
@@ -1667,30 +1822,87 @@ export default function AdminProductComments({
                     active product's comments for the same audience. If no product has any,
                     they get nothing at all. Press Generate.
                   </div>
-                ) : (
-                  <ol className="divide-y divide-zinc-800/60">
-                    {list.filter((c) => !isDropped(c, category)).map((c, i) => (
-                      <li key={c + i} className="flex items-baseline gap-3 px-3 py-1.5">
-                        <span className="w-6 shrink-0 text-right text-[11px] text-zinc-600 tabular-nums">
-                          {i + 1}
-                        </span>
-                        <span className="flex-1 text-sm text-zinc-200">{c}</span>
-                        <span className="shrink-0 text-[11px] text-zinc-600 tabular-nums">
-                          {c.trim().split(/\s+/).filter(Boolean).length}w
-                        </span>
-                        <button
-                          type="button"
-                          onClick={() => void deleteComment(c, category)}
-                          disabled={deleting !== ''}
-                          title="Delete this comment from this audience's set"
-                          className="shrink-0 text-[11px] text-zinc-600 hover:text-rose-400 disabled:opacity-40 transition-colors"
-                        >
-                          {deleting === dropKey(c, category) ? '…' : '✕'}
-                        </button>
-                      </li>
-                    ))}
-                  </ol>
-                )}
+                ) : (() => {
+                  // One tab per voice, in the voices' own order, plus the lines that
+                  // predate voice tracking while any are left.
+                  const tagged = new Set(COMMENT_VOICES.flatMap((v) => byVoice[v] ?? []))
+                  const untagged = list.filter((c) => !tagged.has(c))
+                  const tabs: { id: string; items: string[] }[] = [
+                    ...COMMENT_VOICES.map((v) => ({ id: v as string, items: byVoice[v] ?? [] })),
+                    ...(untagged.length ? [{ id: 'untagged', items: untagged }] : []),
+                  ]
+                  const activeId = tab[category] ?? tabs.find((t) => t.items.length > 0)?.id ?? tabs[0].id
+                  const active = tabs.find((t) => t.id === activeId) ?? tabs[0]
+                  const shown = active.items.filter((c) => !isDropped(c, category))
+                  return (
+                    <>
+                      <div className="flex flex-wrap gap-1 px-3 pt-2 border-b border-zinc-800" role="tablist">
+                        {tabs.map((t) => (
+                          <button
+                            key={t.id}
+                            type="button"
+                            role="tab"
+                            aria-selected={t.id === active.id}
+                            onClick={() => setTab((x) => ({ ...x, [category]: t.id }))}
+                            title={VOICE_BLURB[t.id] ?? ''}
+                            className={`text-xs px-2.5 py-1 rounded-t-lg border border-b-0 ${
+                              t.id === active.id
+                                ? 'bg-zinc-800 text-white border-zinc-600'
+                                : 'text-zinc-400 border-transparent hover:text-zinc-200 hover:bg-zinc-800/50'
+                            }`}
+                          >
+                            {t.id}
+                            <span className={`ml-1.5 tabular-nums ${t.items.length ? 'text-zinc-400' : 'text-zinc-600'}`}>
+                              {t.items.length}
+                            </span>
+                          </button>
+                        ))}
+                      </div>
+                      <div className="flex flex-wrap items-center gap-2 px-3 py-1.5 border-b border-zinc-800">
+                        <span className="text-[11px] text-zinc-500">{VOICE_BLURB[active.id] ?? ''}</span>
+                        {isCommentVoice(active.id) && (
+                          <button
+                            type="button"
+                            onClick={() => void regenerateVoiceTab(category, active.id as CommentVoice)}
+                            disabled={audBusy !== ''}
+                            title={`Rewrite only the ${active.id} comments for this audience; the other voices are left alone`}
+                            className="ml-auto text-[11px] text-zinc-300 border border-zinc-700 hover:bg-zinc-800 rounded px-2 py-0.5 disabled:opacity-40"
+                          >
+                            Regenerate {active.id}
+                          </button>
+                        )}
+                      </div>
+                      {shown.length === 0 ? (
+                        <div className="p-4 text-xs text-zinc-600">
+                          No {active.id} comments yet. Press Generate (or Regenerate {active.id}) to write them.
+                        </div>
+                      ) : (
+                        <ol className="divide-y divide-zinc-800/60">
+                          {shown.map((c, i) => (
+                            <li key={c + i} className="flex items-baseline gap-3 px-3 py-1.5">
+                              <span className="w-6 shrink-0 text-right text-[11px] text-zinc-600 tabular-nums">
+                                {i + 1}
+                              </span>
+                              <span className="flex-1 text-sm text-zinc-200">{c}</span>
+                              <span className="shrink-0 text-[11px] text-zinc-600 tabular-nums">
+                                {c.trim().split(/\s+/).filter(Boolean).length}w
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() => void deleteComment(c, category)}
+                                disabled={deleting !== ''}
+                                title="Delete this comment from this audience's set"
+                                className="shrink-0 text-[11px] text-zinc-600 hover:text-rose-400 disabled:opacity-40 transition-colors"
+                              >
+                                {deleting === dropKey(c, category) ? '…' : '✕'}
+                              </button>
+                            </li>
+                          ))}
+                        </ol>
+                      )}
+                    </>
+                  )
+                })()}
               </div>
             )
           })}

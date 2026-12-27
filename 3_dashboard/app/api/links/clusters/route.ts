@@ -12,7 +12,7 @@ import { getActiveCommentProducts, getUrlsWithProductComments } from '@/lib/db'
 import { PRODUCTS } from '@/lib/config'
 
 export const dynamic = 'force-dynamic'
-export const maxDuration = 60
+export const maxDuration = 300
 
 // Links for one cluster selection, for tools outside the dashboard.
 //

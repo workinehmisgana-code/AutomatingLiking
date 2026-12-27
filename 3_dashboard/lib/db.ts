@@ -10,6 +10,7 @@ import {
   clampRule,
   clampGenreShare,
   DEFAULT_GENRE,
+  isPersonal,
   DEFAULT_GENRE_MIX,
   isGenre,
   isTestEmail,
@@ -53,9 +54,14 @@ import {
   DEFAULT_DATE_WEIGHTS,
   normalizeDateWeights,
   COMMENT_WORD_MIN,
+  RETIRE_AFTER_USERS,
+  INSTAGRAM_RETIRE_AFTER_USERS,
+  RETIRE_MIN_TIKTOK_YT,
   COMMENT_WORD_MAX,
   type CommentStyle,
   isCommentVoice,
+  type CommentVoice,
+  COMMENT_VOICES,
   normaliseMix,
   DEFAULT_COMMENT_STYLE,
   OUR_RATIO_RETIRE_DEFAULT,
@@ -1734,6 +1740,34 @@ export function getClickCountsByUrl(): Promise<Record<string, number>> {
       clickMarks.clickCounts = top
       return prev
     },
+  })
+}
+
+/**
+ * Click counts for the links that COULD be retired - the only thing the worker feeds
+ * use click counts for.
+ *
+ * No link retires below RETIRE_COUNT_FLOOR users (retireThreshold never goes under it),
+ * so a link with fewer is irrelevant to them. The database does the filtering
+ * (HAVING), and a few thousand rows come back instead of every link anyone has
+ * ever opened.
+ */
+export const RETIRE_COUNT_FLOOR = Math.min(RETIRE_AFTER_USERS, INSTAGRAM_RETIRE_AFTER_USERS, RETIRE_MIN_TIKTOK_YT)
+
+export function getRetiringClickCounts(): Promise<Record<string, number>> {
+  return cached('retiringClickCounts', TTL.clicks, async () => {
+    await ensureClickedTable()
+    const { rows } = await pool.query<{ url: string; n: number }>(
+      `SELECT cl.url, COUNT(*)::int AS n
+         FROM clicked_link cl
+        WHERE cl.user_id NOT IN (SELECT id FROM "user" WHERE lower(email) = ANY($1::text[]))
+        GROUP BY cl.url
+       HAVING COUNT(*) >= $2`,
+      [CLICK_EXCLUDED_EMAILS, RETIRE_COUNT_FLOOR]
+    )
+    const out: Record<string, number> = {}
+    for (const r of rows) out[r.url] = r.n
+    return out
   })
 }
 
@@ -3889,6 +3923,13 @@ export async function getOurRatioRetiredUrls(pct: number): Promise<string[]> {
  * The pool's TikTok links retired by the ratio rule, for the feeds to add to
  * the click-quota retirements. Only TikTok: the scan reads TikTok comments.
  */
+/** The URLs the ratio rule retires (any platform; null = the rule is off). */
+export async function ratioRetiredHits(): Promise<Set<string> | null> {
+  const pct = await getOurRatioRetirePct().catch(() => 0)
+  if (!(pct > 0)) return null
+  return new Set(await getOurRatioRetiredUrls(pct).catch(() => [] as string[]))
+}
+
 export async function ourRatioRetiredSet(
   videos: { url?: unknown; platform?: unknown }[]
 ): Promise<Set<string>> {
@@ -5656,6 +5697,13 @@ export async function getBlockedUrls(): Promise<string[]> {
  * default genre, which is harmless either way: there is nothing to serve.
  */
 export async function getBlockedPoolUrls(): Promise<string[]> {
+  // THE POOL IS A TABLE (pool_link), so the join is the database's job: the blocks that
+  // belong to a link actually in the pool, under that link's own genre - a few
+  // thousand URLs - instead of every block there is (372k rows) sent here to be
+  // matched against the pool in JavaScript. Falls back to that if the table is not
+  // there or is empty.
+  const viaTable = await blockedPoolUrlsFromTable().catch(() => null)
+  if (viaTable) return viaTable
   const [pairs, index] = await Promise.all([getBlockedPairs(), getPoolGenreIndex()])
   // Worked out once per change, not once per request: it walks every block
   // there is, and both inputs are the same objects until one of them changes.
@@ -5667,6 +5715,48 @@ export async function getBlockedPoolUrls(): Promise<string[]> {
   }
   blockedPoolMemo = { pairs, n: pairs.length, index, out: Array.from(out) }
   return blockedPoolMemo.out.slice()
+}
+
+function blockedPoolUrlsFromTable(): Promise<string[] | null> {
+  return cached('blockedPoolFromTable', TTL.blocked, async () => {
+    const { rows: probe } = await pool.query<{ n: string }>('SELECT count(*)::text AS n FROM (SELECT 1 FROM pool_link LIMIT 1) t')
+    if (Number(probe[0]?.n ?? 0) === 0) return null
+    await ensureClickedTable()
+    const { rows } = await pool.query<{ url: string }>(
+      `SELECT DISTINCT p.url
+         FROM blocked_link b
+         JOIN pool_link p ON p.url = b.url
+        WHERE b.genre = CASE WHEN p.data->>'genre' = ANY($1::text[]) THEN p.data->>'genre' ELSE $2 END`,
+      [GENRES, DEFAULT_GENRE]
+    )
+    return rows.map((r) => r.url)
+  })
+}
+
+/**
+ * How many blocked links each channel has (any genre, in the pool or not), keyed the way
+ * the Links page keys a channel ('tiktok:handle'). The page wanted every blocked
+ * URL just to count them by channel; the database counts them instead.
+ */
+export function getBlockedChannelCounts(): Promise<Record<string, number>> {
+  return cached('blockedChannelCounts', TTL.blocked, async () => {
+    await ensureClickedTable()
+    const { rows } = await pool.query<{ ch: string; n: number }>(
+      `SELECT ch, COUNT(*)::int AS n FROM (
+         SELECT DISTINCT url,
+                CASE
+                  WHEN url ~* 'tiktok\.com/@[A-Za-z0-9._]+' THEN 'tiktok:' || lower(substring(url from '(?i)tiktok\.com/@([A-Za-z0-9._]+)'))
+                  WHEN url ~* 'youtube\.com/@[A-Za-z0-9._-]+' THEN 'youtube:' || lower(substring(url from '(?i)youtube\.com/@([A-Za-z0-9._-]+)'))
+                  WHEN url ~* 'instagram\.com/[A-Za-z0-9._]+/(p|reel)/' THEN 'instagram:' || lower(substring(url from '(?i)instagram\.com/([A-Za-z0-9._]+)/(?:p|reel)/'))
+                END AS ch
+           FROM blocked_link) t
+        WHERE ch IS NOT NULL
+        GROUP BY ch`
+    )
+    const out: Record<string, number> = {}
+    for (const r of rows) out[r.ch] = r.n
+    return out
+  })
 }
 
 let blockedPoolMemo: { pairs: unknown; n: number; index: unknown; out: string[] } | null = null
@@ -7517,8 +7607,16 @@ export function ensureAdminTables(): Promise<void> {
         -- Style switches written BOTH ways, about half the comments each
         -- (CommentStyle.mix): e.g. {splitBrand,quoteBrand}.
         ALTER TABLE product_comment_setting ADD COLUMN IF NOT EXISTS style_mix TEXT[] NOT NULL DEFAULT '{}';
+        -- A word range PER VOICE, {"tip": {"min": 5, "max": 10}}. A voice with no
+        -- entry uses the product's own range (word_min / word_max).
+        ALTER TABLE product_comment_setting ADD COLUMN IF NOT EXISTS voice_bands JSONB NOT NULL DEFAULT '{}'::jsonb;
+        -- The VOICE ORDER: ["question","tip",...]. Successive users of one link are
+        -- served from successive voices in this list. Empty = no order (serve as before).
+        ALTER TABLE product_comment_setting ADD COLUMN IF NOT EXISTS voice_order JSONB NOT NULL DEFAULT '[]'::jsonb;
         -- First comment on a link quoted + split, later ones plain (CommentStyle.linkAware).
         ALTER TABLE product_comment_setting ADD COLUMN IF NOT EXISTS link_aware BOOLEAN NOT NULL DEFAULT true;
+        -- How personal comments sound: personal | balanced | impersonal (CommentStyle.personal).
+        ALTER TABLE product_comment_setting ADD COLUMN IF NOT EXISTS personal TEXT NOT NULL DEFAULT 'balanced';
         -- Question style vs plain statements. Defaults TRUE because that is what
         -- the generator was switched to; a row written before this column existed
         -- picks it up as well, which is intended - the two styles are a choice to
@@ -7815,10 +7913,34 @@ export async function getProductWordBand(product: string, dflt: WordBand): Promi
 }
 
 /** Band and writing style together — one row, one query, one round trip. */
+/** The per-voice word ranges as stored, cleaned: known voices, sane numbers. */
+export function cleanVoiceBands(v: unknown): Record<string, WordBand> {
+  const out: Record<string, WordBand> = {}
+  if (!v || typeof v !== 'object') return out
+  for (const voice of COMMENT_VOICES) {
+    const b = (v as Record<string, unknown>)[voice] as { min?: unknown; max?: unknown } | null | undefined
+    if (!b || typeof b !== 'object') continue
+    const lo = Number(b.min)
+    const hi = Number(b.max)
+    if (!Number.isFinite(lo) || !Number.isFinite(hi)) continue
+    out[voice] = normaliseWordBand(lo, hi, { min: lo, max: hi })
+  }
+  return out
+}
+
+/** The range for one voice: its own if the admin set one, else the product's. */
+export function bandForVoice(
+  band: WordBand,
+  voiceBands: Record<string, WordBand> | undefined,
+  voice: string
+): WordBand {
+  return voiceBands?.[voice] ?? band
+}
+
 export async function getProductCommentSettings(
   product: string,
   dflt: WordBand
-): Promise<{ band: WordBand; style: CommentStyle; top: TopListSetting }> {
+): Promise<{ band: WordBand; style: CommentStyle; top: TopListSetting; voiceBands: Record<string, WordBand> }> {
   await ensureAdminTables()
   const { rows } = await pool.query<{
     word_min: number
@@ -7830,20 +7952,23 @@ export async function getProductCommentSettings(
     in_sentence: boolean | null
     style_mix: string[] | null
     link_aware: boolean | null
+    personal: string | null
     top_enabled: boolean
     top_count: number
     top_rank: string
     top_days: number
     top_aliases: string[] | null
+    voice_bands: unknown
   }>(
-    `SELECT word_min, word_max, emoji, split_brand, quote_brand, voice, in_sentence, style_mix, link_aware,
-            top_enabled, top_count, top_rank, top_days, top_aliases
+    `SELECT word_min, word_max, emoji, split_brand, quote_brand, voice, in_sentence, style_mix, link_aware, personal,
+            top_enabled, top_count, top_rank, top_days, top_aliases, voice_bands
        FROM product_comment_setting WHERE product = $1`,
     [product]
   )
   const r = rows[0]
-  if (!r) return { band: dflt, style: DEFAULT_COMMENT_STYLE, top: DEFAULT_TOP_LIST }
+  if (!r) return { band: dflt, style: DEFAULT_COMMENT_STYLE, top: DEFAULT_TOP_LIST, voiceBands: {} }
   return {
+    voiceBands: cleanVoiceBands(r.voice_bands),
     // clampTopList validates the stored rank, so an unknown string falls back
     // rather than being trusted into the type.
     top: clampTopList({
@@ -7862,6 +7987,7 @@ export async function getProductCommentSettings(
       inSentence: r.in_sentence === true,
       mix: normaliseMix(r.style_mix),
       linkAware: r.link_aware !== false,
+      personal: isPersonal(r.personal) ? r.personal : 'balanced',
     },
   }
 }
@@ -7894,8 +8020,8 @@ export async function setProductCommentStyle(product: string, style: CommentStyl
   // The row may not exist yet — a product whose band was never touched still
   // needs somewhere to put the style, so this inserts the defaults alongside it.
   await pool.query(
-    `INSERT INTO product_comment_setting (product, word_min, word_max, emoji, split_brand, quote_brand, voice, in_sentence, style_mix, link_aware, updated_at)
-     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, now())
+    `INSERT INTO product_comment_setting (product, word_min, word_max, emoji, split_brand, quote_brand, voice, in_sentence, style_mix, link_aware, personal, updated_at)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, now())
      ON CONFLICT (product) DO UPDATE SET
        emoji = EXCLUDED.emoji,
        split_brand = EXCLUDED.split_brand,
@@ -7904,9 +8030,11 @@ export async function setProductCommentStyle(product: string, style: CommentStyl
        in_sentence = EXCLUDED.in_sentence,
        style_mix = EXCLUDED.style_mix,
        link_aware = EXCLUDED.link_aware,
+       personal = EXCLUDED.personal,
        updated_at = now()`,
     [product, COMMENT_WORD_MIN, COMMENT_WORD_MAX, style.emoji, style.splitBrand, style.quoteBrand,
-     style.voice, style.inSentence === true, normaliseMix(style.mix), style.linkAware !== false]
+     style.voice, style.inSentence === true, normaliseMix(style.mix), style.linkAware !== false,
+     isPersonal(style.personal) ? style.personal : 'balanced']
   )
 }
 
@@ -7947,6 +8075,66 @@ export async function setProductTopList(
   // Saving is also the admin's "recompute": the list is cached for a couple of
   // minutes, and a save is exactly when they want to see today's numbers.
   invalidate(`topComments:${product}`)
+  return next
+}
+
+/**
+ * Set or clear per-voice word ranges. A voice mapped to a range is set; mapped to
+ * null it is cleared (back to the product's range); a voice not mentioned is left
+ * as it is.
+ */
+export async function setProductVoiceBands(
+  product: string,
+  changes: Record<string, WordBand | null>
+): Promise<Record<string, WordBand>> {
+  await ensureAdminTables()
+  const { rows } = await pool.query<{ voice_bands: unknown }>(
+    'SELECT voice_bands FROM product_comment_setting WHERE product = $1',
+    [product]
+  )
+  const next = cleanVoiceBands(rows[0]?.voice_bands)
+  for (const [voice, b] of Object.entries(changes)) {
+    if (!isCommentVoice(voice)) continue
+    if (b === null) delete next[voice]
+    else next[voice] = normaliseWordBand(b.min, b.max, b)
+  }
+  await pool.query(
+    `INSERT INTO product_comment_setting (product, word_min, word_max, voice_bands, updated_at)
+     VALUES ($1, $2, $3, $4::jsonb, now())
+     ON CONFLICT (product) DO UPDATE SET voice_bands = EXCLUDED.voice_bands, updated_at = now()`,
+    [product, COMMENT_WORD_MIN, COMMENT_WORD_MAX, JSON.stringify(next)]
+  )
+  return next
+}
+
+/** A stored voice order cleaned: known voices only, each once, in order. */
+export function cleanVoiceOrder(raw: unknown): CommentVoice[] {
+  const out: CommentVoice[] = []
+  if (Array.isArray(raw)) {
+    for (const v of raw) if (isCommentVoice(v) && !out.includes(v)) out.push(v)
+  }
+  return out
+}
+
+/** The product's voice order; empty when none is set. */
+export async function getVoiceOrder(product: string): Promise<CommentVoice[]> {
+  await ensureAdminTables()
+  const { rows } = await pool.query<{ voice_order: unknown }>(
+    'SELECT voice_order FROM product_comment_setting WHERE product = $1',
+    [product]
+  )
+  return cleanVoiceOrder(rows[0]?.voice_order)
+}
+
+export async function setVoiceOrder(product: string, order: unknown): Promise<CommentVoice[]> {
+  await ensureAdminTables()
+  const next = cleanVoiceOrder(order)
+  await pool.query(
+    `INSERT INTO product_comment_setting (product, word_min, word_max, voice_order, updated_at)
+     VALUES ($1, $2, $3, $4::jsonb, now())
+     ON CONFLICT (product) DO UPDATE SET voice_order = EXCLUDED.voice_order, updated_at = now()`,
+    [product, COMMENT_WORD_MIN, COMMENT_WORD_MAX, JSON.stringify(next)]
+  )
   return next
 }
 
@@ -8301,6 +8489,13 @@ export function ensureCommentsTable(): Promise<void> {
         -- every set did before this existed.
         ALTER TABLE category_comments
           ADD COLUMN IF NOT EXISTS voices JSONB NOT NULL DEFAULT '[]'::jsonb;
+        -- The comments BY VOICE, as {"story": [...], "tip": [...]}. The comments
+        -- column stays the flat list that is served (every voice's lines together,
+        -- plus any older line written before voices were tracked); this says which
+        -- voice each belongs to, so the page can show a tab per voice and a
+        -- regeneration can replace one voice without touching the rest.
+        ALTER TABLE category_comments
+          ADD COLUMN IF NOT EXISTS by_voice JSONB NOT NULL DEFAULT '{}'::jsonb;
         CREATE TABLE IF NOT EXISTS generated_comments (
           product      TEXT PRIMARY KEY,
           comments     JSONB NOT NULL DEFAULT '[]'::jsonb,
@@ -8413,23 +8608,48 @@ export async function productsWithComments(): Promise<Set<string>> {
   return new Set(rows.map((r) => r.product))
 }
 
+/** by_voice as stored, cleaned: known voices only, strings only. */
+function cleanByVoice(v: unknown): Record<string, string[]> {
+  const out: Record<string, string[]> = {}
+  if (!v || typeof v !== 'object') return out
+  for (const voice of COMMENT_VOICES) {
+    const list = (v as Record<string, unknown>)[voice]
+    if (Array.isArray(list)) out[voice] = list.map(String)
+  }
+  return out
+}
+
+/** A comment's identity for de-duplication: letters and digits, any case. */
+function commentKey(t: string): string {
+  const k = t.toLowerCase().replace(/[^a-z0-9\s]/g, '').replace(/\s+/g, ' ').trim()
+  return k || t.toLowerCase().trim()
+}
+
 export async function getCategoryComments(
   product: string,
   category: string
-): Promise<{ comments: string[]; generated_at: Date | null; voices: string[] } | null> {
+): Promise<{
+  comments: string[]
+  generated_at: Date | null
+  voices: string[]
+  /** The comments by voice; a line in `comments` that is in none of these predates voice tracking. */
+  byVoice: Record<string, string[]>
+} | null> {
   await ensureCommentsTable()
   const { rows } = await pool.query<{
     comments: string[]
     generated_at: Date | null
     voices: string[]
+    by_voice: unknown
   }>(
-    'SELECT comments, generated_at, voices FROM category_comments WHERE product = $1 AND category = $2',
+    'SELECT comments, generated_at, voices, by_voice FROM category_comments WHERE product = $1 AND category = $2',
     [product, category]
   )
   const r = rows[0]
   if (!r) return null
   return {
     comments: Array.isArray(r.comments) ? r.comments : [],
+    byVoice: cleanByVoice(r.by_voice),
     generated_at: r.generated_at,
     // Only voices we still recognise: a voice removed from the product would
     // otherwise sit in the recipe forever and fail every regeneration.
@@ -8456,6 +8676,103 @@ export async function saveCategoryComments(
        generated_at = now(), locked_at = NULL`,
     [product, category, JSON.stringify(comments), clean === null ? null : JSON.stringify(clean)]
   )
+}
+
+/**
+ * Write one VOICE's comments into a set, and keep the flat served list in step.
+ *
+ * replace (default): this voice's tab becomes exactly `lines`; the other voices
+ *   are untouched. This is what Generate and the daily plan do, one voice at a time.
+ * append: `lines` are added to the voice's tab (the "+ Add a batch" button).
+ *
+ * A line already present under ANOTHER voice is dropped rather than stored twice.
+ * Lines that predate voice tracking (in the flat list, in no voice) are kept until
+ * pruneUntagged is set - the last step of a complete generation - so a half-done
+ * pass never shrinks what people are being served.
+ *
+ * Locked row, one transaction: the daily plan and an admin pressing Generate can
+ * land on the same set at once.
+ */
+export async function saveVoiceBatch(
+  product: string,
+  category: string,
+  voice: string,
+  lines: string[],
+  opts: { mode?: 'replace' | 'append'; pruneUntagged?: boolean } = {}
+): Promise<{ added: number; total: number }> {
+  if (!isCommentVoice(voice)) throw new Error(`Unknown voice: ${voice}`)
+  await ensureCommentsTable()
+  const client = await pool.connect()
+  try {
+    await client.query('BEGIN')
+    await client.query(
+      'INSERT INTO category_comments (product, category) VALUES ($1, $2) ON CONFLICT DO NOTHING',
+      [product, category]
+    )
+    const { rows } = await client.query<{ comments: unknown; by_voice: unknown }>(
+      'SELECT comments, by_voice FROM category_comments WHERE product = $1 AND category = $2 FOR UPDATE',
+      [product, category]
+    )
+    const flat: string[] = Array.isArray(rows[0]?.comments) ? (rows[0].comments as unknown[]).map(String) : []
+    const byVoice = cleanByVoice(rows[0]?.by_voice)
+    const tagged = new Set(Object.values(byVoice).flat())
+    let untagged = flat.filter((c) => !tagged.has(c))
+
+    const mine = opts.mode === 'append' ? byVoice[voice] ?? [] : []
+    const seen = new Set<string>()
+    for (const v of COMMENT_VOICES) if (v !== voice) for (const c of byVoice[v] ?? []) seen.add(commentKey(c))
+    if (!opts.pruneUntagged) for (const c of untagged) seen.add(commentKey(c))
+    for (const c of mine) seen.add(commentKey(c))
+    const added: string[] = []
+    for (const l of lines) {
+      const k = commentKey(l)
+      if (!k || seen.has(k)) continue
+      seen.add(k)
+      added.push(l)
+    }
+    byVoice[voice] = [...mine, ...added]
+    if (opts.pruneUntagged) untagged = []
+    const next = [...untagged, ...COMMENT_VOICES.flatMap((v) => byVoice[v] ?? [])]
+    const voices = COMMENT_VOICES.filter((v) => (byVoice[v]?.length ?? 0) > 0)
+    await client.query(
+      `UPDATE category_comments
+          SET comments = $3::jsonb, by_voice = $4::jsonb, voices = $5::jsonb,
+              generated_at = now(), locked_at = NULL
+        WHERE product = $1 AND category = $2`,
+      [product, category, JSON.stringify(next), JSON.stringify(byVoice), JSON.stringify(voices)]
+    )
+    await client.query('COMMIT')
+    return { added: added.length, total: next.length }
+  } catch (e) {
+    await client.query('ROLLBACK').catch(() => {})
+    throw e
+  } finally {
+    client.release()
+  }
+}
+
+/** Drop the lines that belong to no voice (written before voices were tracked). */
+export async function pruneUntaggedComments(product: string, category: string): Promise<number> {
+  await ensureCommentsTable()
+  const { rows } = await pool.query<{ comments: unknown; by_voice: unknown }>(
+    'SELECT comments, by_voice FROM category_comments WHERE product = $1 AND category = $2',
+    [product, category]
+  )
+  if (!rows[0]) return 0
+  const flat: string[] = Array.isArray(rows[0].comments) ? (rows[0].comments as unknown[]).map(String) : []
+  const byVoice = cleanByVoice(rows[0].by_voice)
+  const tagged = COMMENT_VOICES.flatMap((v) => byVoice[v] ?? [])
+  // Nothing tagged yet: pruning would empty the set.
+  if (tagged.length === 0) return 0
+  const taggedSet = new Set(tagged)
+  const removed = flat.filter((c) => !taggedSet.has(c)).length
+  if (removed === 0) return 0
+  await pool.query('UPDATE category_comments SET comments = $3::jsonb WHERE product = $1 AND category = $2', [
+    product,
+    category,
+    JSON.stringify(tagged),
+  ])
+  return removed
 }
 
 /**
@@ -8600,16 +8917,20 @@ export async function deleteCategoryComment(
   text: string
 ): Promise<number> {
   await ensureCommentsTable()
-  const { rows } = await pool.query<{ comments: string[] }>(
-    'SELECT comments FROM category_comments WHERE product = $1 AND category = $2',
+  const { rows } = await pool.query<{ comments: string[]; by_voice: unknown }>(
+    'SELECT comments, by_voice FROM category_comments WHERE product = $1 AND category = $2',
     [product, category]
   )
   const before = Array.isArray(rows[0]?.comments) ? rows[0].comments : []
   const after = before.filter((c) => String(c) !== text)
   if (after.length === before.length) return 0
+  // Out of its voice's tab as well, or it would reappear in the flat list on the
+  // next generation.
+  const byVoice = cleanByVoice(rows[0]?.by_voice)
+  for (const v of Object.keys(byVoice)) byVoice[v] = byVoice[v].filter((c) => c !== text)
   await pool.query(
-    'UPDATE category_comments SET comments = $3::jsonb WHERE product = $1 AND category = $2',
-    [product, category, JSON.stringify(after)]
+    'UPDATE category_comments SET comments = $3::jsonb, by_voice = $4::jsonb WHERE product = $1 AND category = $2',
+    [product, category, JSON.stringify(after), JSON.stringify(byVoice)]
   )
   return before.length - after.length
 }
@@ -12219,4 +12540,104 @@ export async function getDailySignups(days: number): Promise<SignupDay[]> {
     [Math.max(1, days)]
   )
   return rows.map((r) => ({ day: r.day, count: r.n, names: r.names ?? [] }))
+}
+
+// ── THE SAME READS, FOR A HANDFUL OF URLS ───────────────────────────────────
+// The admin Links page used to load each of these tables whole (a 135 MB title
+// table, a million-row click count…) to show one window of rows. These read only
+// the rows asked for - one indexed lookup per table - so the page can fill in a
+// window's columns without the whole table (lib/adminLinks hydrateAdminLinks).
+
+export async function getClickCountsForUrls(urls: string[]): Promise<Record<string, Record<string, number>>> {
+  if (urls.length === 0) return {}
+  await Promise.all([ensureClickedTable(), ensureAdminTables()])
+  const { rows } = await pool.query<{ product: string; url: string; n: number }>(
+    `SELECT cl.product, cl.url, COUNT(*)::int AS n
+       FROM clicked_link cl
+      WHERE cl.product IS NOT NULL
+        AND cl.url = ANY($2::text[])
+        AND cl.user_id NOT IN (SELECT id FROM "user" WHERE lower(email) = ANY($1::text[]))
+      GROUP BY cl.product, cl.url`,
+    [CLICK_EXCLUDED_EMAILS, urls]
+  )
+  const out: Record<string, Record<string, number>> = {}
+  for (const r of rows) (out[r.product] ??= {})[r.url] = r.n
+  return out
+}
+
+export async function getLinkTitlesForUrls(urls: string[]): Promise<Record<string, string>> {
+  if (urls.length === 0) return {}
+  await ensureClickedTable()
+  const { rows } = await pool.query<{ url: string; title: string }>(
+    'SELECT url, title FROM link_title WHERE url = ANY($1::text[])',
+    [urls]
+  )
+  const out: Record<string, string> = {}
+  for (const r of rows) if (r.title && !isGenericTitle(r.title)) out[r.url] = r.title
+  return out
+}
+
+export async function getProductCommentCountsForUrls(urls: string[]): Promise<Record<string, Record<string, number>>> {
+  if (urls.length === 0) return {}
+  await ensureClickedTable()
+  const { rows } = await pool.query<{ url: string; product: string; n: number }>(
+    `SELECT url, product, COUNT(*)::int AS n FROM link_product_comment
+      WHERE url = ANY($1::text[]) GROUP BY url, product`,
+    [urls]
+  )
+  const out: Record<string, Record<string, number>> = {}
+  for (const r of rows) (out[r.url] ??= {})[r.product] = r.n
+  return out
+}
+
+export async function getScanCoverageForUrls(urls: string[]): Promise<Record<string, ScanCoverage>> {
+  if (urls.length === 0) return {}
+  await ensureClickedTable()
+  const { rows } = await pool.query<{ url: string; read_count: number; total_count: number | null; complete: boolean }>(
+    'SELECT url, read_count, total_count, complete FROM link_comment_scan WHERE url = ANY($1::text[])',
+    [urls]
+  )
+  const out: Record<string, ScanCoverage> = {}
+  for (const r of rows) out[r.url] = { read: r.read_count, total: r.total_count, complete: r.complete }
+  return out
+}
+
+export async function getLinkStatsForUrls(urls: string[]): Promise<Record<string, LinkStat>> {
+  if (urls.length === 0) return {}
+  await ensureClickedTable()
+  const { rows } = await pool.query<LinkStatRow>(
+    'SELECT url, heart_count, view_count, is_photo, fetched_at FROM link_stat WHERE url = ANY($1::text[])',
+    [urls]
+  )
+  const out: Record<string, LinkStat> = {}
+  for (const r of rows) out[r.url] = linkStatOf(r)
+  return out
+}
+
+export async function getChannelBiosForHandles(handles: string[]): Promise<Record<string, string>> {
+  if (handles.length === 0) return {}
+  await ensureClickedTable()
+  const { rows } = await pool.query<{ handle: string; bio: string }>(
+    'SELECT handle, bio FROM channel_bio WHERE handle = ANY($1::text[])',
+    [handles]
+  )
+  const out: Record<string, string> = {}
+  for (const r of rows) out[r.handle] = r.bio
+  return out
+}
+
+/** Which of these URLs the ratio rule retires (empty when the rule is off). */
+export async function getRatioRetiredAmong(urls: string[]): Promise<Set<string>> {
+  const pct = await getOurRatioRetirePct().catch(() => 0)
+  if (!(pct > 0) || urls.length === 0) return new Set()
+  const min = await getOurRatioMinComments().catch(() => 0)
+  await ensureClickedTable()
+  const { rows } = await pool.query<{ url: string }>(
+    `SELECT url FROM link_comment_scan
+      WHERE url = ANY($3::text[]) AND our_count > 0
+        AND our_count * 100.0 >= $1 * GREATEST(COALESCE(total_count, 0), read_count, our_count, 1)
+        AND our_count >= $2`,
+    [pct, min, urls]
+  )
+  return new Set(rows.map((r) => r.url))
 }

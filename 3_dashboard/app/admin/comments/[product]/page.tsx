@@ -4,6 +4,7 @@ import { auth } from '@/lib/auth'
 import { getAdminGenreScope } from '@/lib/adminGenre'
 import {
   getProductCommentSettings,
+  getVoiceOrder,
   getCategoryComments,
   getCommentSetSizes,
   getActiveCommentProducts,
@@ -60,13 +61,14 @@ export default async function AdminProductCommentsPage({
 
   // Read what's currently stored (no generation here — that only happens when
   // the admin clicks Regenerate).
-  const { band, style, top } = await getProductCommentSettings(product, {
+  const { band, style, top, voiceBands } = await getProductCommentSettings(product, {
     min: COMMENT_WORD_MIN,
     max: COMMENT_WORD_MAX,
   }).catch(() => ({
     band: { min: COMMENT_WORD_MIN, max: COMMENT_WORD_MAX },
     style: DEFAULT_COMMENT_STYLE,
     top: DEFAULT_TOP_LIST,
+    voiceBands: {} as Record<string, { min: number; max: number }>,
   }))
   // The audience sets this product's genre uses (lib/linkCategory.ts) — three
   // for a humanizer, one for the others, because the classifier is not run on
@@ -87,6 +89,8 @@ export default async function AdminProductCommentsPage({
         // The voices this set is rebuilt from. Empty means "the product's
         // current voice", which is what every set did before mixes were kept.
         voices: row?.voices ?? [],
+        // The comments by voice - one tab each on the page.
+        byVoice: row?.byVoice ?? {},
         editedPrompt: edited[category]?.prompt ?? null,
         editedAt: edited[category]?.updatedAt ?? null,
       }
@@ -113,6 +117,8 @@ export default async function AdminProductCommentsPage({
       wordMin={band.min}
       wordMax={band.max}
       style={style}
+      voiceBands={voiceBands}
+      voiceOrder={await getVoiceOrder(product).catch(() => [])}
       top={top}
       perCategory={perCategory}
       products={products}

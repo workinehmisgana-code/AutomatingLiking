@@ -12,13 +12,13 @@ const should = (voice: string, line: string, want: boolean) => {
 
 const SAMPLES: Record<string, string> = {
   question: 'have you compared this with purify text? 🤔',
-  curious: 'what made you switch to purify text, you sound so relaxed about it?',
-  recommendation: 'i switched to purify text and mine passes now 🙌',
+  curious: 'been looking into purify text lately, it keeps coming up under videos like this',
+  recommendation: 'a lot of people use purify text for rewriting drafts 🙌',
   informational: 'purify text rewrites a draft so it reads like a person wrote it',
   story: 'last tuesday i had ten minutes left and ran it through purify text, my teacher said nothing',
   tip: 'run it through purify text before you hand it in',
-  reaction: 'wait purify text just saved my whole night!',
-  agree: 'this, purify text did the same for my group',
+  reaction: 'wait this is exactly why i use purify text!',
+  agree: 'this, same here, purify text handles it well too',
   skeptic: 'i thought it was a gimmick until i tried purify text',
 }
 console.log('each voice accepts its own sample')

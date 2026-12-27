@@ -67,8 +67,9 @@ export default function VerifySettings() {
         setErr(d?.error || `Could not save the ${what}.`)
         return
       }
-      setDays(String(d.minAgeDays ?? ''))
-      setVideo(String(d.videoUrl ?? ''))
+      // Only the field that was saved: the other may hold something typed and not saved yet.
+      if ('minAgeDays' in body) setDays(String(d.minAgeDays ?? ''))
+      if ('videoUrl' in body) setVideo(String(d.videoUrl ?? ''))
       setNote(`Saved the ${what}.`)
     } catch {
       setErr('Could not reach the server.')

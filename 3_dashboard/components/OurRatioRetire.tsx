@@ -112,7 +112,7 @@ export default function OurRatioRetire() {
         {pct > 0 && (
           <button
             type="button"
-            onClick={() => void save(0)}
+            onClick={() => void save(0, minComments)}
             disabled={busy}
             className="text-xs text-zinc-400 hover:text-zinc-200 border border-zinc-700 rounded-lg px-3 py-1 disabled:opacity-40"
           >

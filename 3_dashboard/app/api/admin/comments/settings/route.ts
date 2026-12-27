@@ -4,10 +4,13 @@ import { auth } from '@/lib/auth'
 import {
   isAdminEmail,
   isProduct,
+  genreOfProduct,
+  productsInGenre,
   COMMENT_WORD_MIN,
   COMMENT_WORD_MAX,
   DEFAULT_COMMENT_STYLE,
   isCommentVoice,
+  isPersonal,
   normaliseMix,
   isTopListRank,
   clampTopList,
@@ -19,6 +22,9 @@ import {
 import {
   getProductCommentSettings,
   setProductWordBand,
+  setProductVoiceBands,
+  getVoiceOrder,
+  setVoiceOrder,
   setProductCommentStyle,
   setProductTopList,
   getTopCommentsForProduct,
@@ -46,7 +52,8 @@ export async function GET(req: NextRequest) {
   const product = String(req.nextUrl.searchParams.get('product') ?? '').trim()
   if (!isProduct(product)) return NextResponse.json({ error: 'Unknown product' }, { status: 400 })
   try {
-    const { band, style, top } = await getProductCommentSettings(product, DEFAULTS)
+    const { band, style, top, voiceBands } = await getProductCommentSettings(product, DEFAULTS)
+    const voiceOrder = await getVoiceOrder(product).catch(() => [])
     const sp = req.nextUrl.searchParams
     const wantList = sp.get('list') === '1'
     // The preview overrides. Absent ones keep the saved value; 'enabled' is never
@@ -62,6 +69,8 @@ export async function GET(req: NextRequest) {
       product,
       ...band,
       ...style,
+      voiceBands,
+      voiceOrder,
       top,
       topBounds: TOP_LIST_BOUNDS,
       topDefaults: DEFAULT_TOP_LIST,
@@ -94,6 +103,7 @@ export async function POST(req: NextRequest) {
     band: DEFAULTS,
     style: DEFAULT_COMMENT_STYLE,
     top: DEFAULT_TOP_LIST,
+    voiceBands: {} as Record<string, { min: number; max: number }>,
   }))
   const flag = (v: unknown, was: boolean): boolean => (typeof v === 'boolean' ? v : was)
   const style: CommentStyle = {
@@ -105,6 +115,7 @@ export async function POST(req: NextRequest) {
     // Which switches are written both ways. Absent = leave the stored mix alone.
     mix: body?.mix !== undefined ? normaliseMix(body.mix) : (current.style.mix ?? []),
     linkAware: flag(body?.linkAware, current.style.linkAware !== false),
+    personal: isPersonal(body?.personal) ? body.personal : (current.style.personal ?? 'balanced'),
   }
   // Same rule for the top list: only the keys that were sent are changed, so a
   // save from the length form cannot switch the serving source off.
@@ -122,6 +133,42 @@ export async function POST(req: NextRequest) {
   try {
     await setProductWordBand(product, band)
     await setProductCommentStyle(product, style)
+    // Per-voice ranges: { voice: {min, max} } sets, { voice: null } clears, a voice
+    // left out is untouched. Blank sides fall back to the product's range.
+    let voiceBands = current.voiceBands
+    let changes: Record<string, { min: number; max: number } | null> = {}
+    if (body?.voiceBands && typeof body.voiceBands === 'object') {
+      for (const [v, raw] of Object.entries(body.voiceBands as Record<string, unknown>)) {
+        if (!isCommentVoice(v)) continue
+        if (raw === null) { changes[v] = null; continue }
+        const r = raw as { min?: unknown; max?: unknown }
+        const blank = (x: unknown) => x === '' || x == null
+        if (blank(r?.min) && blank(r?.max)) { changes[v] = null; continue }
+        changes[v] = normaliseWordBand(r?.min, r?.max, band)
+      }
+      voiceBands = await setProductVoiceBands(product, changes)
+    }
+    // The comment LENGTH (the range and each voice's own range) is one setting for
+    // the whole genre: every other product of this product's genre gets the same.
+    // Only a length that ACTUALLY CHANGED is copied: saving a style switch or the top
+    // list also sends the range, and that must not rewrite the siblings' lengths.
+    let appliedTo: string[] = []
+    const bandChanged =
+      (body?.min !== undefined || body?.max !== undefined) &&
+      (band.min !== current.band.min || band.max !== current.band.max)
+    const bandsChanged = Object.entries(changes).filter(([v, b]) => {
+      const was = current.voiceBands[v]
+      return b === null ? !!was : !was || was.min !== b.min || was.max !== b.max
+    })
+    if (bandChanged || bandsChanged.length > 0) {
+      appliedTo = productsInGenre(genreOfProduct(product)).filter((p) => p !== product && isProduct(p))
+      for (const p of appliedTo) {
+        if (bandChanged) await setProductWordBand(p, band)
+        if (bandsChanged.length > 0) await setProductVoiceBands(p, Object.fromEntries(bandsChanged))
+      }
+    }
+    let voiceOrder = await getVoiceOrder(product).catch(() => [])
+    if (Array.isArray(body?.voiceOrder)) voiceOrder = await setVoiceOrder(product, body.voiceOrder)
     let top = current.top
     if (Object.keys(topIn).length > 0) {
       try {
@@ -134,7 +181,7 @@ export async function POST(req: NextRequest) {
     // The saved list comes back with the save, so the page never shows a list
     // that belongs to the previous setting.
     const list = top.enabled ? await getTopCommentsForProduct(product, top).catch(() => []) : []
-    return NextResponse.json({ ok: true, product, ...band, ...style, top, list })
+    return NextResponse.json({ ok: true, product, ...band, ...style, voiceBands, voiceOrder, top, list, appliedTo })
   } catch (e) {
     return NextResponse.json({ error: String(e) }, { status: 500 })
   }

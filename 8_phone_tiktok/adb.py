@@ -20,11 +20,28 @@ def _env():
     return env
 
 
+class PhoneGone(RuntimeError):
+    """The phone stopped answering (unplugged, Wi-Fi dropped, wireless debugging off)."""
+
+
+_GONE = re.compile(r"device (?:'[^']*' )?(?:not found|offline|unauthorized)|no devices/emulators|connection (?:reset|refused|timed out)|closed", re.I)
+
+
 def raw(*args, serial=None, timeout=30, binary=False):
     cmd = [find_adb()] + (["-s", serial] if serial else []) + list(args)
-    r = subprocess.run(cmd, capture_output=True, timeout=timeout, env=_env())
+    try:
+        r = subprocess.run(cmd, capture_output=True, timeout=timeout, env=_env())
+    except subprocess.TimeoutExpired:
+        # A hung adb call used to escape as a bare TimeoutExpired, which every caller
+        # then treated as an unknown crash. Say what happened instead.
+        raise PhoneGone(f"adb did not answer within {timeout}s ({' '.join(map(str, args))[:60]})")
     out = r.stdout if binary else r.stdout.decode("utf-8", "replace")
     err = r.stderr.decode("utf-8", "replace")
+    # With the phone gone adb prints the reason on stderr and nothing on stdout, so every
+    # read came back EMPTY and the loops above carried on tapping a screen they could not
+    # see. A failed call whose error says the device is gone is raised, not returned.
+    if serial and r.returncode != 0 and _GONE.search(err):
+        raise PhoneGone(err.strip().splitlines()[0][:160] if err.strip() else "phone not reachable")
     return r.returncode, out, err
 
 
@@ -181,11 +198,19 @@ class Device:
 
     def ui(self):
         """Return a list of visible nodes: dict(text, desc, id, bounds, clickable)."""
-        self.sh("uiautomator", "dump", "/sdcard/ui.xml", timeout=40)
-        _, xml, _ = raw("exec-out", "cat", "/sdcard/ui.xml", serial=self.serial, timeout=20)
-        try:
-            root = ET.fromstring(xml[xml.index("<"):])
-        except Exception:
+        # The old file is removed first: when a dump FAILS (TikTok is busy animating) the
+        # previous screen's file is still there, and it was read as if it were this one.
+        root = None
+        for attempt in range(2):
+            self.sh("rm", "-f", "/sdcard/ui.xml")
+            self.sh("uiautomator", "dump", "/sdcard/ui.xml", timeout=60)
+            _, xml, _ = raw("exec-out", "cat", "/sdcard/ui.xml", serial=self.serial, timeout=20)
+            try:
+                root = ET.fromstring(xml[xml.index("<"):])
+                break
+            except Exception:
+                time.sleep(1.0)
+        if root is None:
             return []
         nodes = []
         for n in root.iter("node"):

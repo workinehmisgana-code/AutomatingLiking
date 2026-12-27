@@ -92,10 +92,15 @@ def post_next(dev, cfg, st, log=None, stop=lambda: False):
         dev.sh("touch", f"'{remote}'")
         dev.sh("am", "broadcast", "-a", "android.intent.action.MEDIA_SCANNER_SCAN_FILE", "-d", f"file://{remote}")
         s.sleep(3)
-        newest = dev.sh("content query --uri content://media/external/video/media --projection _data "
-                        "--sort 'date_added DESC' | head -1")
-        if name not in newest:
-            return fail("the phone's gallery didn't register the video yet")
+        # The media scanner can take a few seconds on a busy phone: ask again before giving up.
+        for _ in range(4):
+            newest = dev.sh("content query --uri content://media/external/video/media --projection _data "
+                            "--sort 'date_added DESC' | head -1")
+            if name in newest:
+                break
+            s.sleep(3)
+        else:
+            return fail("the phone's gallery didn't register the video")
 
         s.start()
         s.to_feed()
@@ -161,6 +166,7 @@ def post_next(dev, cfg, st, log=None, stop=lambda: False):
             if dev.keyboard_shown():
                 dev.back()
                 s.pause(0.8, 1.5)
+        step("step: caption done, looking for Post")
         post_btn = None
         for _ in range(3):
             post_btn = s.find(text="Post", region=(.4, .85, 0, 1), exact=True)
@@ -189,6 +195,10 @@ def post_next(dev, cfg, st, log=None, stop=lambda: False):
         return "posted", f"posted {name}"
     except Stop:
         return fail("stopped")
+    except Exception as e:
+        # Anything else (the phone dropped off Wi-Fi, an adb call hung): a failed post with
+        # a reason and a screenshot, not an exception the caller has to guess about.
+        return fail(f"{type(e).__name__}: {e}")
     finally:
         try:
             dev.sh("rm", "-f", f"'{remote}'")

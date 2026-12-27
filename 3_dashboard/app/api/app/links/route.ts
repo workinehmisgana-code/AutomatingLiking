@@ -3,7 +3,7 @@ import { isTiktokVerified } from '@/lib/profileGate'
 import { userIdFromApp } from '@/lib/appAuth'
 import {
   getClickedUrls,
-  getClickCountsByUrl,
+  getRetiringClickCounts,
   getBlockedPoolUrls,
   getConfirmedBrokenUrls,
   getServeOnlyClean,
@@ -159,7 +159,7 @@ export async function GET(req: NextRequest) {
   const [clicked, clickCounts, videos, blocked, effective, unrelated, broken, onlyClean] =
     await Promise.all([
       getClickedUrls(userId).catch(() => [] as string[]),
-      getClickCountsByUrl().catch(() => ({}) as Record<string, number>),
+      getRetiringClickCounts().catch(() => ({}) as Record<string, number>),
       loadVideosJson(),
       getBlockedPoolUrls().catch(() => [] as string[]),
       getEffectivePlatformLimits(),

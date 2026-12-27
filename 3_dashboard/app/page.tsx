@@ -15,7 +15,7 @@ import type { Video } from '@/components/Dashboard'
 import { auth } from '@/lib/auth'
 import {
   getClickedUrls,
-  getClickCountsByUrl,
+  getRetiringClickCounts,
   getTodayClickCountsByPlatform,
   getHourlyClickTimes,
   getUserProfile,
@@ -211,7 +211,7 @@ export default async function Home() {
       getClickedUrls(session.user.id).catch(() => [] as string[]),
       // Retirement counts every distinct user who opened the link, across all
       // products — with no per-user product there is no per-product audience.
-      getClickCountsByUrl().catch(() => ({}) as Record<string, number>),
+      getRetiringClickCounts().catch(() => ({}) as Record<string, number>),
       getTodayClickCountsByPlatform(session.user.id).catch(() => ({}) as Record<string, number>),
       getHourlyClickTimes(session.user.id, maxWindowMs).catch(() => ({}) as Record<string, number[]>),
       getUnreadMessages(session.user.id).catch(() => []),

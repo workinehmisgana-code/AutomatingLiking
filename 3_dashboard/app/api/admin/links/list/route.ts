@@ -5,6 +5,8 @@ import { getAdminGenreScope } from '@/lib/adminGenre'
 import { isAdminEmail } from '@/lib/config'
 import {
   buildAdminLinks,
+  hydrateAdminLinks,
+  needsFor,
   filterAdminLinks,
   parseLinkQuery,
   sortAdminLinks,
@@ -12,7 +14,7 @@ import {
 } from '@/lib/adminLinks'
 
 export const dynamic = 'force-dynamic'
-export const maxDuration = 60
+export const maxDuration = 300
 
 // How many rows one request may return. The page renders a window; the totals
 // and the filtering are computed over the whole pool regardless.
@@ -44,7 +46,16 @@ export async function GET(req: NextRequest) {
   }
   try {
     const qy = await parseQuery(req.nextUrl.searchParams)
-    const built = await buildAdminLinks(qy.product ?? '')
+    // The retired count needs the click table whole; the page asks for it on its own
+    // so the rows do not wait for it.
+    if (req.nextUrl.searchParams.get('counts') === '1') {
+      const full = await buildAdminLinks(qy.product ?? '')
+      return NextResponse.json({ counts: full.counts })
+    }
+    // Only the tables this query's filters and sort read are loaded whole; the
+    // window's other columns are looked up by URL (hydrateAdminLinks).
+    const needs = needsFor(qy)
+    const built = await buildAdminLinks(qy.product ?? '', needs)
     const matched = sortAdminLinks(filterAdminLinks(built.rows, qy, built.retirePlatforms), qy)
 
     if (req.nextUrl.searchParams.get('urls') === '1') {
@@ -53,7 +64,12 @@ export async function GET(req: NextRequest) {
 
     const offset = Math.min(qy.offset ?? 0, Math.max(0, matched.length - 1))
     return NextResponse.json({
-      rows: matched.slice(offset, offset + (qy.limit ?? MAX_ROWS)),
+      rows: await hydrateAdminLinks(
+        matched.slice(offset, offset + (qy.limit ?? MAX_ROWS)),
+        qy.product ?? '',
+        new Set(needs),
+        built.retirePlatforms
+      ),
       matched: matched.length,
       offset,
       limit: qy.limit ?? MAX_ROWS,

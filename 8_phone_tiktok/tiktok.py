@@ -5,10 +5,13 @@ import math
 import random
 import time
 
+import adb
 import human as H
 
 PACKAGES = ["com.zhiliaoapp.musically", "com.ss.android.ugc.trill"]
 # Buttons that only dismiss a nag. Never anything that agrees to something.
+LOOP_MOVED = 10   # a frame this different from the first: the video has moved on
+LOOP_SAME = 3     # ...and this close to it again: the video has looped
 POPUP_DISMISS = ["Not now", "Maybe later", "Later", "No thanks", "Skip", "Got it", "Remind me later", "Close"]
 
 
@@ -21,6 +24,7 @@ class Session:
         self.dev, self.cfg, self.b = dev, cfg, cfg["browse"]
         self.log, self.rec, self.stopped = log, rec, stop
         self.pkg = None
+        self.lengths, self.last_length = [], None
         self.n = dict(videos=0, likes=0, saves=0, follows=0, comments=0, profiles=0, searches=0, errors=0)
 
     # ---- helpers -----------------------------------------------------
@@ -107,11 +111,30 @@ class Session:
                 return True
         return False
 
-    def to_feed(self, tries=16):
-        """Back out only while NOT on the feed; backing out of the feed quits the app."""
+    def to_feed(self, tries=16, seconds=150):
+        """Back out only while NOT on the feed; backing out of the feed quits the app.
+
+        Bounded by TIME as well as tries: reading one screen takes 12-20 s on TikTok's
+        editor and picker, so sixteen tries was five minutes of a job holding the phone.
+        When the screens will not give way (or half the time has gone) the app is closed
+        and opened again, which lands on the feed from anywhere."""
+        last_sig, same = None, 0
+        t0 = time.time()
+        reset_done = False
         for _ in range(tries):
             if self.stopped():
                 raise Stop()
+            if not reset_done and time.time() - t0 > seconds / 2:
+                reset_done = True
+                self.log("screens will not close; restarting TikTok")
+                self.dev.sh("am", "force-stop", self.pkg)
+                self.pause(1.5, 2.5)
+                self.dev.launch(self.pkg)
+                self.pause(4, 6)
+                last_sig, same = None, 0
+                continue
+            if time.time() - t0 > seconds:
+                break
             if not self.in_app():
                 self.dev.launch(self.pkg)
                 self.pause(3, 5)
@@ -119,6 +142,18 @@ class Session:
             nodes = self.dev.ui()
             if self.on_feed(nodes):
                 return True
+            # THE SAME SCREEN TWICE RUNNING means the last way out did nothing (the gallery
+            # picker with a video selected leaves the camera's labels in the accessibility
+            # tree underneath, so it looked like the camera and its X was tapped through the
+            # picker). Back is the one exit every screen has.
+            sig = tuple(sorted((n.get("desc") or n.get("text") or "") for n in nodes))[:80]
+            same = same + 1 if sig == last_sig else 0
+            last_sig = sig
+            if same >= 1 or self.find(text="Selected", region=(0, 0, .3, .2), nodes=nodes) or self.find(text="AutoCut", nodes=nodes):
+                self.dev.back()
+                self.pause(1.0, 1.8)
+                same = 0
+                continue
             if self.dismiss_popup(nodes):
                 continue
             # leaving an unfinished upload: TikTok may ask whether to keep it. We never keep it.
@@ -145,16 +180,128 @@ class Session:
         return self.on_feed()
 
     # ---- behaviours --------------------------------------------------
+    def _strip(self):
+        """A small slice from the middle of the screen (the video, not the buttons), sampled
+        down. Taken on the phone so only ~0.7 MB crosses the cable: ~0.5s a frame, a full
+        screenshot is 4x that."""
+        d = self.dev
+        row = d.w * 4
+        _, out, _ = adb.raw("exec-out", f"screencap | dd bs={row} skip={int(d.h * .30)} count={int(d.h * .15)} 2>/dev/null",
+                            serial=d.serial, binary=True, timeout=20)
+        # Average colour of a 12 x 6 grid, not the pixels themselves: the same moment
+        # sampled 0.25s apart still looks alike, which exact pixels would not.
+        rows = len(out) // row
+        fp = []
+        for gy in range(6):
+            for gx in range(12):
+                tot = n = 0
+                for y in range(gy * rows // 6, (gy + 1) * rows // 6, 7):
+                    base = y * row
+                    for x in range(gx * d.w // 12, (gx + 1) * d.w // 12, 9):
+                        o = base + x * 4
+                        tot += out[o] + out[o + 1] + out[o + 2]
+                        n += 3
+                fp.append(tot / n if n else 0)
+        return fp
+
+    @staticmethod
+    def _frame_diff(a, b):
+        n = min(len(a), len(b))
+        return sum(abs(a[i] - b[i]) for i in range(n)) / n if n else 99.0
+
+    def measure_length(self, until):
+        """TikTok loops a video when it ends, so the time from one frame until the same frame
+        comes round again is the length. Polls frames until `until` seconds have passed (and
+        a little beyond when the loop is not seen yet - see watch()). Returns
+        (length_seconds or None, seconds_spent). Never raises on a failed grab."""
+        t0 = time.time()
+        first = None
+        seen = 0
+        left = False
+        length = None
+        while time.time() - t0 < until:
+            if self.stopped():
+                raise Stop()
+            try:
+                a = time.time()
+                f = self._strip()
+                now = (a + time.time()) / 2
+            except adb.PhoneGone:
+                raise
+            except Exception:
+                break
+            seen += 1
+            if seen <= 2:  # the first frames can still be the swipe settling or the previous video
+                continue
+            if first is None:
+                first, t_first = f, now
+                continue
+            diff = self._frame_diff(first, f)
+            if diff > LOOP_MOVED:
+                left = True
+            elif left and diff < LOOP_SAME and now - t_first >= 2.5:
+                # Within a frame or two of the loop point: look at the next few frames
+                # and take the closest, so the answer is not early by a step.
+                best_d, best_t = diff, now
+                for _ in range(3):
+                    try:
+                        a = time.time()
+                        g = self._strip()
+                        n2 = (a + time.time()) / 2
+                    except adb.PhoneGone:
+                        raise
+                    except Exception:
+                        break
+                    dg = self._frame_diff(first, g)
+                    if dg < best_d:
+                        best_d, best_t = dg, n2
+                    elif dg > best_d + 1:
+                        break
+                length = best_t - t_first
+                break
+        return length, time.time() - t0
+
     def watch(self):
         t = self.dwell(self.b["watch_seconds"])
+        length = None
+        if self.b.get("measure_length", True):
+            # Watch up to the planned time, and keep going (to the cap) if the loop has not
+            # come round yet, so a video longer than the plan still gets measured.
+            cap = max(t, float(self.b.get("length_cap", 40)))
+            length, spent = self.measure_length(cap)
+            if length is None and spent < t:
+                self.sleep(t - spent)
+            t = spent if length is not None else max(t, spent)
         self.count("videos")
-        self.log(f"watched video #{self.n['videos']} for {t:.0f}s")
+        self.last_length = length
+        if length is not None:
+            self.lengths.append(length)
+            self.log(f"watched video #{self.n['videos']} for {t:.0f}s - it is {length:.1f}s long")
+        elif self.b.get("measure_length", True):
+            self.log(f"watched video #{self.n['videos']} for {t:.0f}s - length unknown (longer than {t:.0f}s, or too still to tell)")
+        else:
+            self.log(f"watched video #{self.n['videos']} for {t:.0f}s")
+
+    def already_liked(self):
+        """True when the like button says the video is liked. Tapping it then (or
+        double-tapping the video, which TikTok treats the same) would UNLIKE it - and
+        count that as a like - so a liked video is left alone."""
+        for n in self.dev.ui():
+            if n["bounds"][0] > self.dev.w * .75 and self.dev.h * .3 < n["bounds"][1] < self.dev.h * .85:
+                dsc = n["desc"].lower()
+                # "Like video 62K likes" = not liked yet; "Video liked" = liked.
+                if dsc.startswith("video liked") or "unlike" in dsc:
+                    return True
+        return False
 
     def maybe_like(self):
         b = self.b
         if self.n["likes"] >= b["max_likes"] or not H.chance(b["p_like"]):
             return
         d = self.dev
+        if self.already_liked():
+            self.log("already liked, leaving it")
+            return
         if H.chance(0.6):  # double-tap the video, the natural way
             d.double_tap(H.jitter(d.w * .45, d.w * .08), H.jitter(d.h * .45, d.h * .08))
         else:

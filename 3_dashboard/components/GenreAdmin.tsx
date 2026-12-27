@@ -340,8 +340,19 @@ export default function GenreAdmin({
                     value={p.id}
                     onChange={(e) => {
                       const products = form.products.slice()
-                      products[i] = { ...p, id: e.target.value.toLowerCase().replace(/[^a-z0-9]/g, '') }
-                      set('products', products)
+                      const nextId = e.target.value.toLowerCase().replace(/[^a-z0-9]/g, '')
+                      products[i] = { ...p, id: nextId }
+                      // The base comments are keyed by the product id, so renaming the product
+                      // carries them along instead of leaving them under the old name.
+                      setForm((f) => {
+                        if (!f) return f
+                        const seeds = { ...f.seeds }
+                        if (p.id !== nextId && p.id in seeds && !(nextId in seeds)) {
+                          seeds[nextId] = seeds[p.id]
+                          delete seeds[p.id]
+                        }
+                        return { ...f, products, seeds }
+                      })
                     }}
                   />
                   <input

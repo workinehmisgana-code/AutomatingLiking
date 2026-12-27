@@ -1,6 +1,6 @@
 'use client'
 
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import Link from 'next/link'
 
 interface Row {
@@ -90,6 +90,9 @@ export default function AdminAccountTasks() {
   const [pay, setPay] = useState<PayRow[]>([])
   const [payBusy, setPayBusy] = useState('')
 
+  // What each box held when it was last loaded, so a reload (search, status tab,
+  // another Save) only replaces a box the admin has NOT edited.
+  const storedBoxes = useRef({ domain: '', password: '', recovery: '' })
   const load = useCallback(async () => {
     setErr('')
     try {
@@ -100,11 +103,13 @@ export default function AdminAccountTasks() {
       if (!res.ok) { setErr(d?.error || 'Could not load.'); return }
       setRows(d.rows ?? [])
       setDomain(d.domain ?? '')
-      setDomainBox(d.domain ?? '')
+      const was = storedBoxes.current
+      setDomainBox((box) => (box === was.domain ? d.domain ?? '' : box))
       setPassword(d.password ?? '')
-      setPasswordBox(d.password ?? '')
+      setPasswordBox((box) => (box === was.password ? d.password ?? '' : box))
       setRecovery(d.recovery ?? '')
-      setRecoveryBox(d.recovery ?? '')
+      setRecoveryBox((box) => (box === was.recovery ? d.recovery ?? '' : box))
+      storedBoxes.current = { domain: d.domain ?? '', password: d.password ?? '', recovery: d.recovery ?? '' }
       setOpen(!!d.open)
       setRate(Number(d.rate) || 0)
       setPay(Array.isArray(d.pay) ? d.pay : [])

@@ -1151,6 +1151,18 @@ export default function AdminDashboard({
   // before the sweep blocks them. Held as a string so the field can be empty
   // while being typed; the server clamps whatever arrives.
   const [blockSample, setBlockSample] = useState('50')
+  // Start from the Auto-block rule's saved sample, not a fixed 50, unless the admin
+  // has already typed something here.
+  const blockSampleTouched = useRef(false)
+  useEffect(() => {
+    fetch('/api/admin/block-rules')
+      .then((r) => r.json())
+      .then((d) => {
+        const s = Number(d?.rules?.sample)
+        if (!blockSampleTouched.current && Number.isFinite(s) && s > 0) setBlockSample(String(s))
+      })
+      .catch(() => {})
+  }, [])
 
   function stopSweepNow() {
     stopSweep.current = true
@@ -1988,7 +2000,7 @@ export default function AdminDashboard({
                   max={80}
                   step={5}
                   value={blockSample}
-                  onChange={(e) => setBlockSample(e.target.value)}
+                  onChange={(e) => { blockSampleTouched.current = true; setBlockSample(e.target.value) }}
                   disabled={sweeping}
                   className="w-12 bg-zinc-950 border border-zinc-700 rounded px-1 py-0.5 text-center text-zinc-100 tabular-nums disabled:opacity-50"
                 />

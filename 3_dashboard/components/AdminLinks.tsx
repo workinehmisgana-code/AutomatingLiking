@@ -296,11 +296,12 @@ export default function AdminLinks({
   const [counts, setCounts] = useState<{
     total: number
     byPlatform: Record<string, number>
-    retired: number
+    retired: number | null // null until the click counts have been read (they load on their own)
     unrelated: number
     blocked: number
     dateOnly: number // active links with no search rank — hidden in rank mode
-  }>({ total: 0, byPlatform: {}, retired: 0, unrelated: 0, blocked: 0, dateOnly: 0 })
+  }>({ total: 0, byPlatform: {}, retired: null, unrelated: 0, blocked: 0, dateOnly: 0 })
+  const retiredAskedAt = useRef(0)
   const [uploadDays, setUploadDays] = useState<string[]>([])
   const [products, setProducts] = useState<string[]>([])
   const [retirePlatforms, setRetirePlatforms] = useState<string[]>([])
@@ -2068,11 +2069,28 @@ export default function AdminLinks({
       try {
         const res = await fetch(`/api/admin/links/list?${queryFor(winOffset)}`)
         const d = await res.json().catch(() => ({}))
-        if (!res.ok) { setLoadErr(d?.error || 'Could not load links.'); return }
+        if (!res.ok) { setLoadErr(d?.error || `Could not load links (HTTP ${res.status}${res.status === 504 ? ', timed out' : ''}).`); return }
         setRows(d.rows ?? [])
         setWinStart(d.offset ?? winOffset)
         setMatched(Number(d.matched) || 0)
-        setCounts(d.counts ?? counts)
+        if (d.counts && d.counts.retired == null) {
+          // The click table is only read whole when a filter needs it, so the retired
+          // count comes from a request of its own and the rows do not wait for it.
+          setCounts((c) => ({ ...d.counts, retired: c.retired }))
+          if (Date.now() - retiredAskedAt.current > 60_000) {
+            retiredAskedAt.current = Date.now()
+            const cp = new URLSearchParams({ counts: '1' })
+            if (productSel) cp.set('product', productSel)
+            fetch(`/api/admin/links/list?${cp.toString()}`)
+              .then((r) => r.json())
+              .then((j) => {
+                if (j?.counts && j.counts.retired != null) setCounts((c) => ({ ...c, retired: j.counts.retired }))
+              })
+              .catch(() => {})
+          }
+        } else {
+          setCounts(d.counts ?? counts)
+        }
         setUploadDays(d.uploadDays ?? [])
         // Only replace it when the server sent one: a narrow filter returns the
         // keywords of the WHOLE pool, but an error path returns none, and
@@ -2706,7 +2724,7 @@ export default function AdminLinks({
             ))}
             <span className="flex items-center gap-1.5 text-amber-300">
               🔒 retired
-              <span className="tabular-nums">{counts.retired.toLocaleString()}</span>
+              <span className="tabular-nums">{counts.retired === null ? '…' : counts.retired.toLocaleString()}</span>
             </span>
             <span className="flex items-center gap-1.5 text-red-300">
               🚫 unrelated

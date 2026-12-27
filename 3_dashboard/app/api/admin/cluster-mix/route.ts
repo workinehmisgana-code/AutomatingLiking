@@ -34,6 +34,6 @@ export async function PATCH(req: NextRequest) {
   }
   // Clamped rather than rejected: setClusterDateShare owns the bounds, and an
   // empty field means the default instead of 0 — see clampShare.
-  const dateShare = await setClusterDateShare(Number(body.dateShare))
+  const dateShare = await setClusterDateShare(body.dateShare as number)
   return NextResponse.json({ ok: true, dateShare, rankShare: 100 - dateShare })
 }

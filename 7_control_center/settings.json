@@ -1,17 +1,16 @@
 {
   "search": {
     "platforms": [
-      "tiktok"
+      "tiktok",
+      "youtube"
     ],
-    "genre": "humanizer",
+    "genre": "website",
     "run_genres": [
-      "humanizer",
-      "website",
-      "slides"
+      "website"
     ],
     "queries_by_genre": {
       "humanizer": "humanizer\nAI text humanizer\nbypass AI detector\nai paraphraser\nnaturalwrite humanizer\ngrubbyai humanizer\nwalterwritesai humanizer\nwritehuman humanizer\nLegitWriter humanizer\npaperbleach humanizer\nmaskai humanizer\nundetectableai humanizer\nverva humanizer\naihumanizer\nturnitin detector\ngptzero detector\noriginalityai detector\npangram detector",
-      "website": "ai website builder\nai app builder\nbest website ai develop\nbuild a website with ai\nno code website\nbase44 website builder\nemergent website builder\nlovable website builder\nwix website builder\nwebador website builder\nshopify website builder\nSquarespace website builder\nHostinger AI website builder\nCatDoes website builder\nManus AI website builder\nFramer AI website builder\nReplit Agent website builder\nv0 AI website builder",
+      "website": "ai website builder\nai app builder\nhow to build website with ai\nhow to app website with ai\nbest website ai develop\nbuild a website with ai\nno code website\nbase44 website builder\nemergent website builder\nlovable website builder\nwix website builder\nwebador website builder\nshopify website builder\nSquarespace website builder\nHostinger AI website builder\nCatDoes website builder\nManus AI website builder\nFramer AI website builder\nReplit Agent website builder\nv0 AI website builder",
       "slides": "AI PowerPoint generator\nAI presentation maker\nAI PPT generator\nmake PowerPoint with AI\nAI presentation generator\ncreate slides with AI\nAI slides maker\nPowerPoint presentation AI tool\nturn text into PowerPoint AI\ngenerate presentation from prompt\nGamma AI presentation\nBeautiful AI presentation maker\nSlidesAI presentation generator\nPlus AI PowerPoint\nKimi presentation\nCanva AI presentation maker\nAI presentation from PDF\nAI PowerPoint maker free\ncreate professional slides in seconds\nAI presentation tool for students",
       "link-in-bio": "Linktree alternative\nLinktree alternative app\nLinktree alternative website\nhow to Beacons app\nhow to Beacons AI\nhow to Lnk.Bio\nhow to Taplink app\nhow to Campsite.bio\nhow to Solo.to\nhow to Liinks.co\nput all your links in one place\none link for all your social media\none link for everything\ncreate your own link in bio page\nlink in bio website builder\nlink in bio tool\nlink in bio app\npersonal link landing page\nsocial media link page builder\nshare all your links with one link",
       "study-helper": "study tips\nhow to study for exams\nstudy with me\nexam revision tips\nhow to pass exams\nstudy hacks for students\nfinals week study\nhow to study effectively\nstudent study routine\nlast minute exam study",

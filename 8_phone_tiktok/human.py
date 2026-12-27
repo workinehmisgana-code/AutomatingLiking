@@ -46,6 +46,9 @@ def swipe_down(dev):
 
 def tap_in(dev, node):
     """Tap somewhere inside a node's box, not dead centre."""
+    if not node:
+        return False
     x1, y1, x2, y2 = node["bounds"]
     w, h = x2 - x1, y2 - y1
     dev.tap(x1 + w * random.uniform(0.3, 0.7), y1 + h * random.uniform(0.3, 0.7))
+    return True

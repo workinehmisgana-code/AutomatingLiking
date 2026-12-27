@@ -21,13 +21,15 @@ import {
 import { llmChat, llmTakesBigBatches } from './llm'
 import { buildAudiencePrompt, fillEditedPrompt } from './prompts'
 import { COMMENTS } from './comments'
-import { audiencesForProduct } from './config'
+import { audiencesForProduct, COMMENT_VOICES } from './config'
 import { copyForProduct, SHARED_JARGON, rewriteUser, shapesFor } from './prompts'
 import {
   getProductCommentSettings,
+  bandForVoice,
   addCategoryVoice,
   getCategoryComments,
-  saveCategoryComments,
+  saveVoiceBatch,
+  pruneUntaggedComments,
   acquireCategoryLock,
   releaseCategoryLock,
   getEditedPrompt,
@@ -48,7 +50,9 @@ const EMOJI =
 
 // Upbeat only â€” the tone is "this worked out", never sarcasm or panic. Picked by
 // position so a batch gets a spread instead of the same face on every line.
-const VIBES = ['\u{1F64C}', '\u2728', '\u{1F4AF}', '\u{1F525}', '\u{1FAF6}', '\u{1F44F}', '\u{1F4AA}', '\u{1F60C}']
+// Plain, friendly faces. The old set (raised hands, sparkles, 100, fire, clapping, flexed
+// arm) is what promotional bot comments end on, and a batch of them reads as one.
+const VIBES = ['\u{1F60A}', '\u{1F642}', '\u{1F60C}', '\u{1F44D}', '\u{1F605}', '\u{1F604}', '\u{1F917}', '\u{1F60E}']
 
 /** The text with every emoji removed and whitespace collapsed. */
 /** Variation selectors and ZWJ are parts of an emoji, not emoji themselves. */
@@ -171,7 +175,7 @@ const SLOGANS =
 // trims a sentence to hit its exact word target, and they are already sitting in
 // the stored sets, so they are rejected outright rather than posted.
 const DANGLING = new RegExp(
-  '(^|\\s)(' + 'a|an|and|as|at|but|by|for|from|in|into|is|its|just|like|my|of|on|or|our|really|so|than|the|their|then|to|very|was|were|when|while|with|without|your|about|after|before|every|even|have|has|had|do|does|did|will|would|can|could|get|gets|got|be|been|am|are' + ')[.,!?\\s]*$',
+  '(^|\\s)(' + 'a|an|and|as|at|but|by|for|from|in|into|is|its|just|like|my|of|on|or|our|really|so|than|the|their|then|to|very|was|were|when|while|with|without|your|about|after|before|every|even|have|has|had|do|does|did|will|would|can|could|get|gets|got|be|been|am|are|always|still|today|anyway|constantly|easily|forever' + ')[.,!?\\s]*$',
   'i'
 )
 // A question that puts OUR OWN product in doubt.
@@ -219,7 +223,7 @@ const COMPARISON = new RegExp(
 const ENDORSING = new RegExp(
   [
     // First person about one's own results.
-    String.raw`\bi\s+(use|used|switched|tried|love|recommend|swear)\b`,
+    String.raw`\bi\s+(switched|tried|love|recommend|swear)\b`,
     String.raw`\bmy\s+(essay|essays|paper|papers|work|writing|thesis|assignment)\b`,
     String.raw`\bmine\s+(passes|passed|comes\s+back)\b`,
     String.raw`\bworks\s+for\s+me\b`,
@@ -253,6 +257,21 @@ const TIP_START = new RegExp(
   'i'
 )
 const ASKS_FOR = /\b(compar\w*|vs|versus|better|try|tried|trying|test|tested|testing|video|show|run|ever)\b/i
+// The generic way of recommending ("a lot of people use it", "a solid choice"). The
+// recommendation voice is made of it, and the informational voice must not contain
+// it: informational says what a thing IS, recommendation says it is a good pick.
+const RECOMMENDING =
+  /\b(a\s+lot\s+of\s+people|plenty\s+of\s+people|solid\s+(choice|pick|option)|dependable|go-?to|good\s+(choice|option|pick)|worth\s+knowing|recommend\w*)\b/i
+// Specifics: a number, a percentage, or a reported result/event. The generic voices
+// (recommendation, informational) state what a thing is or is good for, never what
+// happened to somebody or what a checker scored.
+const SPECIFIC = /(\d|%|\b(passed|flagged|handed|said|says|swears?|got|scored|failed|caught|helped|raised|saved|submitted|fixed|cleared|worked|finished|earned|earns|grades?|deadline|minutes)\b)/i
+// Interest, not a verdict: "been looking into", "keeps coming up", "curious about".
+const CURIOUS_MARKER =
+  /\b(curious|been\s+(looking|meaning|reading|thinking)|keeps?\s+(coming|popping|showing)|heard\s+(good|about|a\s+lot)|saw\s+(people|others)|might\s+(try|give)|thinking\s+(about|of)|looking\s+into|interested|wondering|want\s+to\s+try)\b/i
+// The agree voice answers an earlier comment about the PRODUCT, not the video.
+const ABOUT_THE_VIDEO =
+  /\b(this\s+(video|vid|channel|clip)|the\s+(video|vid|channel)|your\s+(video|vid|channel)|(great|nice|good|love\s+this)\s+video|creator)\b/i
 const EXCLAIM_END = /!+\s*$/
 const REACT_OPEN = /^(wait|omg|ok\s+so|okay\s+so|no\s+way|not\s+me|bro|yo+|wow|hold\s+on|bruh|dude|hang\s+on|wtf)\b/i
 const AGREE_OPEN = /^(this|same|facts|exactly|100\s*%|yes|yep|true|agreed|seconding|so\s+true|literally|can\s+confirm|co-?sign|\^)/i
@@ -264,7 +283,7 @@ const DOUBT_WORD =
 // moment in it - it is a verdict, not an event.
 const SCENE = new RegExp(
   String.raw`\b(last\s+\w+|yesterday|tonight|ago|that\s+(night|day|morning)|the\s+(night|day|morning)\s+before|` +
-    String.raw`\d+\s*(am|pm|minutes?|mins?|hours?|days?|weeks?)|at\s+\d|while\s+i|when\s+i|sitting|` +
+    String.raw`\d+\s*(am|pm|minutes?|mins?|hours?|days?|weeks?)|at\s+\d|while\s+i|when\s+i|sitting|all\s+(semester|year|week|term)|` +
     String.raw`(was|were)\s+\w+ing|had\s+\w+\s+(left|minutes|hours)|(my|our)\s+(roommate|sister|brother|friend|` +
     String.raw`teacher|prof|boss|mom|dad|group|client|class)\s+\w+)\b`,
   'i'
@@ -280,30 +299,36 @@ export function fitsVoice(voice: string, line: string): boolean {
       // video. A question about them with none of that in it is the curious voice.
       return q && !FIRST_PERSON.test(t) && !TIP_START.test(t) && ASKS_FOR.test(t)
     case 'curious':
-      return q
+      // A statement of interest, written under somebody else's video.
+      // No personal event, person, number or result: interest, not a report.
+      return !q && CURIOUS_MARKER.test(t) && !TIP_START.test(t) && !EXCLAIM_END.test(t) && !SCENE.test(t) && !SPECIFIC.test(t)
     case 'informational':
-      return !q && !FIRST_PERSON.test(t) && !/\byou(r|'re|re)?\b/i.test(t) && !EXCLAIM_END.test(t)
+      // Generic: no I, no you, no particular event or person.
+      // Flat, generic, a light personal note allowed ("i use it to ...") but no scene,
+      // person, number or result - and nothing that belongs to another voice.
+      return (
+        !q && !/\byou(r|'re|re)?\b/i.test(t) && !EXCLAIM_END.test(t) && !SCENE.test(t) &&
+        !RECOMMENDING.test(t) && !SPECIFIC.test(t) && !CURIOUS_MARKER.test(t) && !DOUBT_WORD.test(t) &&
+        !TIP_START.test(t) && !AGREE_OPEN.test(t) && !REACT_OPEN.test(t)
+      )
     case 'recommendation':
-      // A verdict: not a question, not an order, not a shout.
-      return !q && !TIP_START.test(t) && !EXCLAIM_END.test(t)
+      // A GENERIC verdict: not personal (no I/my, no scene), not a question, an
+      // order or a shout. Personal experience is the story and skeptic voices.
+      return !q && !TIP_START.test(t) && !EXCLAIM_END.test(t) && !SCENE.test(t) && !SPECIFIC.test(t) && !DOUBT_WORD.test(t)
     case 'story':
       return !q && FIRST_PERSON.test(t) && SCENE.test(t) && !TIP_START.test(t) && !EXCLAIM_END.test(t)
     case 'tip':
       return !q && TIP_START.test(t) && !FIRST_PERSON.test(t) && !EXCLAIM_END.test(t)
     case 'reaction':
-      return !q && (EXCLAIM_END.test(t) || REACT_OPEN.test(t)) && !TIP_START.test(t)
+      return !q && (EXCLAIM_END.test(t) || REACT_OPEN.test(t)) && !TIP_START.test(t) && !SCENE.test(t) && !SPECIFIC.test(t)
     case 'agree':
-      return !q && AGREE_OPEN.test(t) && !TIP_START.test(t)
+      return !q && AGREE_OPEN.test(t) && !TIP_START.test(t) && !ABOUT_THE_VIDEO.test(t) && !SCENE.test(t) && !SPECIFIC.test(t)
     case 'skeptic':
       return !q && DOUBT_WORD.test(t) && !EXCLAIM_END.test(t)
     default:
       return true
   }
 }
-
-// Is anyone actually being addressed? The curious voice asks a person something;
-// a line with no "you" in it is a rhetorical question wearing a friendly tone.
-const SECOND_PERSON = new RegExp(String.raw`\b(you|your|you're|youre|u|ur)\b`, 'i')
 
 // A comment written by the company rather than by a person.
 //
@@ -387,6 +412,14 @@ export function sanitize(
   for (const raw of lines) {
     if (typeof raw !== 'string') continue
     let s = raw.trim().replace(/^["'\s]+|["'\s]+$/g, '')
+    // Typographic characters a person on a phone does not type: non-breaking and
+    // fancy hyphens ("go-to"), curly quotes, the ellipsis character, odd spaces.
+    s = s
+      .replace(/[\u2010-\u2015\u2212]/g, '-')
+      .replace(/[\u2018\u2019]/g, "'")
+      .replace(/[\u201C\u201D]/g, '"')
+      .replace(/\u2026/g, '...')
+      .replace(/[\u00A0\u2007\u202F]/g, ' ')
     if (!s) continue
     // This comment's own style, with every mixed switch decided for it.
     const per = resolveMix(style, pickBalanced)
@@ -410,18 +443,15 @@ export function sanitize(
     // Both question voices must actually be questions, and neither may argue
     // against the product. They differ in what the question is ABOUT, which is
     // the prompt's job; these two rules are the same for both.
-    if (style.voice === 'question' || style.voice === 'curious') {
+    if (style.voice === 'question') {
       if (!isQuestion(s)) continue
       // Never allowed either way: our own product questioned.
       if (SELF_DOUBT.test(s)) continue
       // Comparisons are the POINT of the question voice and the ruin of the
       // curious one â€” see COMPARISON.
-      if (style.voice === 'curious' && COMPARISON.test(s)) continue
     }
-    // A curious comment is addressed to a PERSON. Without a second person in it
-    // the model has written a rhetorical question again, which is the other
-    // voice â€” and the whole difference between the two is who is being asked.
-    if (style.voice === 'curious' && !SECOND_PERSON.test(s)) continue
+    // Curious is a statement of interest, never a ranking.
+    if (style.voice === 'curious' && COMPARISON.test(s)) continue
     // Informational means informational: a line that endorses, compares or
     // speaks in the first person is a recommendation wearing a flat tone.
     if (style.voice === 'informational' && ENDORSING.test(s)) continue
@@ -485,11 +515,12 @@ export function sanitize(
 
 export async function settingsFor(
   product: Product
-): Promise<{ band: WordBand; style: CommentStyle }> {
+): Promise<{ band: WordBand; style: CommentStyle; voiceBands: Record<string, WordBand> }> {
   const dflt = { min: COMMENT_WORD_MIN, max: COMMENT_WORD_MAX }
   return getProductCommentSettings(product, dflt).catch(() => ({
     band: dflt,
     style: DEFAULT_COMMENT_STYLE,
+    voiceBands: {} as Record<string, WordBand>,
   }))
 }
 
@@ -571,7 +602,9 @@ function sample<T>(arr: T[], n: number): T[] {
  */
 export async function regenerateCategoryProducts(
   products: readonly Product[],
-  categories: readonly LinkCategory[] = LINK_CATEGORIES
+  categories: readonly LinkCategory[] = LINK_CATEGORIES,
+  /** Stop starting new work after this time (ms since epoch); what is left is reported, not done. */
+  deadline = Infinity
 ): Promise<Record<string, { ok: boolean; count?: number; error?: string }>> {
   const out: Record<string, { ok: boolean; count?: number; error?: string }> = {}
   // Sequential, not parallel: concurrent rewrites of the same product hit the
@@ -585,8 +618,12 @@ export async function regenerateCategoryProducts(
     const wanted = audiencesForProduct(p)
     for (const c of categories.filter((x) => wanted.includes(x))) {
       const key = `${p}/${c}`
+      if (Date.now() >= deadline) {
+        out[key] = { ok: false, error: 'not reached - out of time; run it again to carry on' }
+        continue
+      }
       try {
-        out[key] = { ok: true, count: await regenerateCategory(p, c) }
+        out[key] = { ok: true, count: await regenerateCategory(p, c, undefined, deadline) }
       } catch (e) {
         out[key] = { ok: false, error: String(e) }
       }
@@ -618,28 +655,13 @@ export async function appendToCategory(
 ): Promise<{ added: number; total: number }> {
   const base = baseComments(product)
   if (base.length === 0) return { added: 0, total: 0 }
-  const { band, style } = await settingsFor(product)
+  const { band: productBand, style, voiceBands } = await settingsFor(product)
+  // This voice's own word range, if the admin set one.
+  const band = bandForVoice(productBand, voiceBands, style.voice)
   const big = await llmTakesBigBatches().catch(() => false)
   const fresh = await callGroqForAudience(product, category, sample(base, batchSize(band, big)), band, style)
-
-  const stored = (await getCategoryComments(product, category).catch(() => null))?.comments ?? []
-  const key = (t: string) => stripEmoji(t).toLowerCase()
-  const seen = new Set(stored.map(key))
-  const added: string[] = []
-  for (const c of fresh) {
-    const k = key(c)
-    if (seen.has(k)) continue
-    seen.add(k)
-    added.push(c)
-  }
-  const merged = [...stored, ...added]
-  await saveCategoryComments(product, category, merged)
-  // Record the voice on the set, so the nightly rebuild makes this batch again
-  // instead of flattening the mix back to one voice. Done even when the batch
-  // added nothing new: the voice was still asked for, and an admin who presses
-  // Add twice means it both times.
-  await addCategoryVoice(product, category, style.voice).catch(() => [])
-  return { added: added.length, total: merged.length }
+  // Into the voice's own tab, de-duplicated against every other voice's lines.
+  return saveVoiceBatch(product, category, style.voice, fresh, { mode: 'append' })
 }
 
 export async function callGroqForAudience(
@@ -730,7 +752,57 @@ async function callWithSystem(
   // come from.
   const clean = sanitize(product, arr, band, { style, banCliches: true })
   if (clean.length === 0) throw new Error('No valid rewrites returned')
+  // A SECOND PASS, as an editor: the first pass bends sentences to hit lengths and
+  // product placement, and a rule-checker cannot tell "i had minutes left purify
+  // text saved" from a sentence a person would write. The editor fixes the ones that
+  // can be fixed and drops the ones that cannot; whatever it returns goes back through
+  // the same rules. If it fails, or leaves nothing, the first pass stands.
+  const polished = await polishLines(product, clean, band, style).catch(() => null)
+  if (polished && polished.length > 0) return polished
   return clean
+}
+
+/**
+ * The editing pass (see callWithSystem). Returns the lines that read as a real
+ * person's sentence, repaired where a small fix was enough, or null when the
+ * editor could not be reached.
+ */
+async function polishLines(
+  product: Product,
+  lines: string[],
+  band: WordBand,
+  style: CommentStyle
+): Promise<string[] | null> {
+  const mention = productMatchWords(product)
+  const system =
+    `You are the editor of a batch of short social-media comments, each written by a ` +
+    `different ordinary person. For EACH comment decide: (a) it already reads like a ` +
+    `real person typed it - complete grammatical sentence, natural word order, makes ` +
+    `sense on its own - return it EXACTLY unchanged; (b) it has a grammar or word-order ` +
+    `problem, a missing verb, a spliced-together fragment or an awkward phrase - fix it ` +
+    `with the smallest change that makes it sound natural; (c) it cannot be made to sound ` +
+    `natural - return null. Rules for every fix: keep the meaning, the voice and the ` +
+    `tone (a statement stays a statement, ${style.voice === 'question' ? 'a question stays a question ending in "?", ' : 'never add a question mark, '}` +
+    `a first-person line stays first person), keep the name "${mention}" written exactly ` +
+    `like that and never at the very start, add no new facts, numbers or claims, keep it ` +
+    `${band.min}-${band.max} words, keep it casual (lowercase is fine, contractions are ` +
+    `fine), and leave any trailing emoji as it is. Never make it sound like an ad. ` +
+    `Return strict JSON: {"comments": [...]} with exactly one entry per input, same order, ` +
+    `each a string or null.`
+  const { content } = await llmChat({
+    temperature: 0.3,
+    jsonObject: true,
+    maxTokens: Math.max(1200, lines.length * 90),
+    timeoutMs: 20_000,
+    messages: [
+      { role: 'system', content: system },
+      { role: 'user', content: JSON.stringify({ comments: lines }) },
+    ],
+  })
+  const arr = (JSON.parse(content) as { comments?: unknown })?.comments
+  if (!Array.isArray(arr) || arr.length !== lines.length) return null
+  const kept = arr.map((x) => (typeof x === 'string' && x.trim() ? x : null))
+  return sanitize(product, kept.filter((x): x is string => x !== null), band, { style, banCliches: true })
 }
 
 /**
@@ -768,92 +840,74 @@ async function batchForVoice(
 }
 
 /**
- * Generate + persist one product's comments for one audience, REBUILDING THE
- * WHOLE MIX.
+ * Generate ONE VOICE's batch for one audience and write it into that voice's tab,
+ * replacing what that voice held. The other voices are untouched.
  *
- * A set is a deliberate blend: generate on one voice, switch the voice, add
- * another batch. That is the only way a comment section stops reading as one
- * person with several accounts. Regeneration used to throw it away â€” it made a
- * single batch in whatever voice happened to be selected, so the nightly cron
- * flattened every mix an admin had built, overnight, silently.
+ * The unit everything else is made of: Generate on the page calls it once per
+ * voice (one short request each), and the daily plan works through it task by
+ * task across runs, so no single request has to hold nine LLM calls.
  *
- * Now the voices a set was built from are recorded on the set itself, and a
- * regeneration makes one batch per recorded voice and merges them. A set with
- * no recorded mix uses the product's current voice, which is exactly what every
- * set did before, and records it so the next rebuild matches this one.
+ * `pruneUntagged` is for the last voice of a complete pass: the lines that
+ * predate voice tracking are dropped then, and only then.
+ */
+export async function generateVoice(
+  product: Product,
+  category: LinkCategory,
+  voice: CommentVoice,
+  opts: { pruneUntagged?: boolean } = {}
+): Promise<number> {
+  const base = baseComments(product)
+  if (base.length === 0) return 0
+  const { band: productBand, style, voiceBands } = await settingsFor(product)
+  // Each voice has its own word range when one is set (Comment length, per voice).
+  const band = bandForVoice(productBand, voiceBands, voice)
+  const batch = await batchForVoice(product, category, base, band, style, voice)
+  if (batch.length === 0) return 0
+  const { added } = await saveVoiceBatch(product, category, voice, batch, {
+    mode: 'replace',
+    pruneUntagged: opts.pruneUntagged,
+  })
+  return added
+}
+
+/**
+ * Generate + persist one product's comments for one audience: EVERY voice, each
+ * in its own tab.
  *
- * AND THE ADMIN CAN OVERRULE THE RECIPE, which is the whole point of the voice
- * selector. `voices` given here replaces it: the page sends the voice on screen
- * when somebody presses Regenerate, because they are looking at that dropdown
- * when they press it, and "set informational, press Regenerate, get questions"
- * is indefensible however well the recipe rule is explained. The nightly cron
- * passes nothing and keeps the recipe, which is what the recipe was for.
- *
- * Deduped across voices on the same key appendToCategory uses, so two voices
- * that happen to produce the same line store it once.
+ * Generate and the daily plan both write all the voices (COMMENT_VOICES), so a
+ * set always holds every kind of sentence and the page can show them side by
+ * side. `override` limits it to those voices (the rest are left as they are).
+ * A voice that fails is skipped and the others still land; it only throws when
+ * nothing at all was written. Sequential: concurrent batches for one product
+ * exhaust the tokens-per-minute budget and the later ones simply fail.
  */
 export async function regenerateCategory(
   product: Product,
   category: LinkCategory,
-  /**
-   * Rebuild from exactly these instead of the set's recorded recipe.
-   *
-   * The admin page sends the selected voice; the cron sends nothing. Unknown
-   * values are dropped, and an empty result falls back to the recipe rather than
-   * generating nothing.
-   */
-  override?: readonly string[]
+  override?: readonly string[],
+  /** Stop starting voices after this time (ms since epoch). */
+  deadline = Infinity
 ): Promise<number> {
-  const base = baseComments(product)
-  if (base.length === 0) return 0
-  const { band, style } = await settingsFor(product)
-
-  const stored = await getCategoryComments(product, category).catch(() => null)
+  if (baseComments(product).length === 0) return 0
   const asked = (override ?? []).filter(isCommentVoice)
-  const recorded = (stored?.voices ?? []).filter(isCommentVoice)
-  const voices: CommentVoice[] = asked.length
-    ? asked
-    : recorded.length
-      ? recorded
-      : [style.voice]
-
-  const key = (t: string) => stripEmoji(t).toLowerCase()
-  const seen = new Set<string>()
-  const out: string[] = []
-  const usedVoices: CommentVoice[] = []
+  const voices: readonly CommentVoice[] = asked.length ? asked : COMMENT_VOICES
+  let written = 0
+  let failed = 0
   let lastError: unknown = null
-
-  // Sequential, not parallel: several batches for one product at once exhaust
-  // the Groq tokens-per-minute budget and the later ones simply fail.
-  for (const voice of voices) {
-    let batch: string[] = []
+  for (let i = 0; i < voices.length; i++) {
+    if (Date.now() >= deadline) break
     try {
-      batch = await batchForVoice(product, category, base, band, style, voice)
+      written += await generateVoice(product, category, voices[i], {
+        // A complete pass only: the older untagged lines go when the last voice lands.
+        pruneUntagged: !asked.length && i === voices.length - 1 && failed === 0,
+      })
     } catch (e) {
-      // One voice failing must not lose the others. Remembered so a total
-      // failure still throws rather than quietly writing an empty set.
+      failed++
       lastError = e
-      continue
-    }
-    if (batch.length === 0) continue
-    usedVoices.push(voice)
-    for (const c of batch) {
-      const k = key(c)
-      if (seen.has(k)) continue
-      seen.add(k)
-      out.push(c)
     }
   }
-
-  if (out.length === 0) {
-    if (lastError) throw lastError
-    return 0
-  }
-  // Record the voices that ACTUALLY produced something. A voice that failed
-  // tonight stays in the recipe only if it worked â€” otherwise a permanently
-  // broken voice would be retried forever and its absence never noticed.
-  await saveCategoryComments(product, category, out, usedVoices)
-  return out.length
+  if (written === 0 && lastError) throw lastError
+  return written
 }
 
 /**
@@ -864,6 +918,16 @@ export async function regenerateCategory(
  * list, and the caller looks to another product for the same audience rather
  * than serving a comment written for nobody in particular.
  */
+/**
+ * The AGREE-voice lines of one audience's set. Those comments reply to an earlier
+ * comment of ours about the product, so the serving path only hands them out under
+ * a video that already carries one (see serveFromBank).
+ */
+export async function agreeLinesFor(product: string, category: LinkCategory): Promise<Set<string>> {
+  const row = await getCategoryComments(product, category).catch(() => null)
+  return new Set((row?.byVoice?.agree ?? []).map((c) => String(c).trim()))
+}
+
 export async function getFreshCategoryComments(
   product: string,
   category: LinkCategory
@@ -878,7 +942,11 @@ export async function getFreshCategoryComments(
     const won = await acquireCategoryLock(product, category, LOCK_LEASE_MS)
     if (won) {
       try {
-        if ((await regenerateCategory(product, category)) > 0) {
+        // A person is waiting on this request, so it must not hold nine model calls:
+        // an EMPTY set gets one batch in the product's own voice and the daily plan
+        // fills in the rest; a stale set is left to the daily plan altogether.
+        const own = (await settingsFor(product)).style.voice
+        if (!current || current.comments.length === 0 ? (await regenerateCategory(product, category, [own])) > 0 : false) {
           const saved = await getCategoryComments(product, category)
           if (saved && saved.comments.length > 0) {
             return {

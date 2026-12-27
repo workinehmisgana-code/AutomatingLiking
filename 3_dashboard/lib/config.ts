@@ -960,6 +960,20 @@ export interface CommentStyle {
    * Absent = on: stored rows from before it existed get it.
    */
   linkAware?: boolean
+  /**
+   * HOW PERSONAL THE COMMENT SOUNDS. 'personal' = the writer's own situation, in
+   * first person ("i", "my"), one small real detail; 'impersonal' = no "i" or "my",
+   * no story about the writer, only the thing and what it does; 'balanced' (or
+   * absent) = the voice decides, as before. Optional so a style stored before it
+   * existed still parses.
+   */
+  personal?: Personal
+}
+
+export type Personal = 'personal' | 'balanced' | 'impersonal'
+export const PERSONAL_LEVELS: readonly Personal[] = ['personal', 'balanced', 'impersonal'] as const
+export function isPersonal(v: unknown): v is Personal {
+  return typeof v === 'string' && (PERSONAL_LEVELS as readonly string[]).includes(v)
 }
 
 /** The switches that can be mixed (the voice has its own mix: the set's voices). */
@@ -1000,13 +1014,17 @@ export function resolveMix(
 // (sanitize), so a line that drifts into another voice is thrown away.
 //
 //   question        asks the CREATOR to compare / try / make a video on it   (?)
-//   curious         asks the creator about THEMSELVES, product as an aside   (?)
-//   recommendation  "i use it, here is what happened" - first person, a verdict
-//   informational   what it IS, flat - no I, no you, no opinion
+//   curious         a STATEMENT of interest, as a viewer of somebody else's
+//                   humanizer / detector video, product in passing
+//   recommendation  a general pointer that it is a good choice - a LIGHT personal
+//                   touch at most, nothing specific
+//   informational   what it IS, flat - may carry a light personal note, no more
 //   story           a past-tense scene: one specific moment, no verdict
 //   tip             an instruction to other viewers: starts with a verb, "you"
-//   reaction        a spontaneous burst - interjection / "!" - no explanation
-//   agree           a reply backing the comment above - starts "this"/"same"
+//   reaction        a spontaneous burst under somebody else's humanizer /
+//                   detector video - interjection / "!" - a statement, not a question
+//   agree           a reply agreeing with an EARLIER COMMENT of ours about the
+//                   product (not with the video) - starts "this"/"same"
 //   skeptic         doubted it first, then changed their mind
 export type CommentVoice =
   | 'question'
@@ -1030,7 +1048,7 @@ export const COMMENT_VOICES: readonly CommentVoice[] = [
   'skeptic',
 ] as const
 /** The voices whose comment is a question (ends in "?"). Every other voice is a statement. */
-export const QUESTION_VOICES: readonly CommentVoice[] = ['question', 'curious'] as const
+export const QUESTION_VOICES: readonly CommentVoice[] = ['question'] as const
 export function isCommentVoice(v: unknown): v is CommentVoice {
   return typeof v === 'string' && (COMMENT_VOICES as readonly string[]).includes(v)
 }
@@ -1043,6 +1061,7 @@ export const DEFAULT_COMMENT_STYLE: CommentStyle = {
   inSentence: false,
   mix: [],
   linkAware: true,
+  personal: 'balanced',
 }
 
 /**

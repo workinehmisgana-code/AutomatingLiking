@@ -554,6 +554,24 @@ function inSentenceRule(style: CommentStyle, mention: string): string {
   )
 }
 
+/**
+ * WHERE THE COMMENT GOES. Every comment is posted under a COMPETITOR'S AD on TikTok,
+ * Instagram or YouTube: a video made to promote a rival product, whose viewers are
+ * people the ad has just pitched to. The writer is one of those viewers, a stranger to
+ * the creator, who happens to mention our product. Applies to every voice.
+ */
+export function placementRule(): string {
+  return (
+    `WHERE THE COMMENT GOES: under a COMPETITOR'S AD - a TikTok, Instagram or YouTube video ` +
+    `made to promote a rival product, not ours. You are an ordinary viewer scrolling past that ` +
+    `ad. The ad is the rival's, so never praise, thank or address the creator, never talk as ` +
+    `if the video were ours, and never name the rival or the ad's product. Where the viewer ` +
+    `would plausibly be reacting to being sold something (an ad, a promo, another one), the ` +
+    `comment may sit in that moment - but it is still about what YOU use or noticed, in a few ` +
+    `plain words, never a counter-pitch.`
+  )
+}
+
 export function productBackground(product: Product): string {
   // WHAT THE PRODUCT IS comes from the genre table, not from here. This used to
   // state the humanizer definition inline, which was invisible while every
@@ -633,23 +651,27 @@ export function voiceShapeRule(
     // reading as an advert in question form.
     case 'curious':
       return (
-        `Write a question to the creator about THEM — what they did, how they do it, what ` +
-        `changed for them — ending in "?" and using "you". ` +
-        `Mention the product in passing inside it, a few words at most, taking for granted ` +
-        `it is good: ${ex.curiousAside}. ` +
-        `Never doubt it and never ask which is better. ` +
-        `Never "i", "my" or "mine" - the whole comment is about THEM - and never a tip, a ` +
-        `story or an exclamation. `
+        `Write as a viewer commenting under a COMPETITOR'S AD video - an ad for a rival ` +
+        `product, never under our own video, and never as if the video were ours. A plain STATEMENT of interest, not a question: no "?" anywhere. ` +
+        `Show a little curiosity about ${mention}, mentioned in passing: "been looking into ` +
+        `${mention} lately", "${mention} keeps coming up when people talk about this", ` +
+        `"might give ${mention} a go after watching this". ` +
+        `Never doubt it, never rank or compare it, never advise, never tell a story or ` +
+        `exclaim. No personal event, person, number or result. `
       )
     // A person answering "what do you use?". Plainer, and it says something a
     // reader can act on.
     case 'recommendation':
       return (
-        `Write as someone who uses it and recommends it, in the first person from their own ` +
-        `experience — ${ex.recommendVerbs}. A ` +
-        `recommendation, never a slogan. It is a VERDICT on what you use: no question, no ` +
-        `instruction to the reader (never start with try, use, just, make sure), no ` +
-        `exclamation, and no scene-setting story. `
+        `Write a recommendation: say ${mention} is a good choice for what it does ` +
+        `(${ex.plainFact}), the way a general pointer reads. A LIGHT personal touch is fine - ` +
+        `one casual "i" or "my" at most ("i use it for drafts", "my go-to for ...") - but ` +
+        `never too personal: no named person (a teacher, a friend, a boss), no particular ` +
+        `event, day, grade or result, no story, no numbers. "a lot of people use it for ...", ` +
+        `"a dependable option for ...", "a solid choice when you need ..." are the register. ` +
+        `A recommendation, never a slogan: no question, no instruction (never start with ` +
+        `try, use, just, make sure), no exclamation. Present tense only (it does, it is, it ` +
+        `helps) - never past tense, never what happened. `
       )
     // A scene, not a verdict: the only voice that is built from a moment in time.
     case 'story':
@@ -672,18 +694,23 @@ export function voiceShapeRule(
     // A reflex, not a sentence somebody planned: fragments and an interjection.
     case 'reaction':
       return (
-        `Write a SPONTANEOUS REACTION: a short outburst from someone surprised or relieved. ` +
-        `Fragments, not a composed sentence. It starts with an interjection (wait, omg, ok ` +
-        `so, no way, not me, bro, hold on) or ends in "!" - ideally both. ${mention} is the ` +
-        `cause of the reaction. No advice, no explanation, no question, no comparison. `
+        `Write a SPONTANEOUS REACTION from a viewer of a COMPETITOR'S AD video - an ad for a ` +
+        `rival product, never our own video, and never as if the video were ours. A short outburst in a normal statement, not a ` +
+        `question: no "?" anywhere. It starts with an interjection (wait, omg, ok so, no ` +
+        `way, not me, bro, hold on) or ends in "!" - ideally both - and ${mention} comes ` +
+        `into it in passing as what the video made you think of or use. No advice, no ` +
+        `explanation, no comparison, no ranking, and no personal event, person, number or ` +
+        `result. `
       )
     // A reply to somebody else's comment: the only voice that talks to another commenter.
     case 'agree':
       return (
-        `Write a short REPLY backing up the comment above yours, as another commenter ` +
-        `agreeing. It STARTS with an agreement word - this, same, facts, exactly, 100%, can ` +
-        `confirm, seconding, so true - and then adds one detail of your own that involves ` +
-        `${mention}. Never a question, never an instruction, never a story. `
+        `Write a short REPLY to an EARLIER COMMENT under the video that recommends ${mention} ` +
+        `- agree with what THAT COMMENT said about ${mention}, not with the video, its ` +
+        `creator or its topic. It STARTS with an agreement word - this, same, facts, exactly, ` +
+        `100%, can confirm, seconding, so true - and adds one small detail of your own about ` +
+        `${mention}. Never mention the video, the creator or the channel. Never a question, ` +
+        `never an instruction, never a story, no personal event, person, number or result. `
       )
     // Doubt first, conversion second. The only voice that begins by disagreeing.
     case 'skeptic':
@@ -698,7 +725,11 @@ export function voiceShapeRule(
     default:
       return (
         `State one plain fact and stop. No recommending, no praise, no superlatives, no ` +
-        `comparisons, nothing in the first person, no "you", no question, no exclamation. ` +
+        `comparisons, no "you", no question, no exclamation. It may carry a LIGHT personal ` +
+        `note ("i use it to ...") but never too personal: no particular person, event, day, ` +
+        `grade, number or result, and no story - what the thing is and does, true of it for ` +
+        `anybody. Present tense only (it does, it is) - never past tense, never what ` +
+        `happened. ` +
         `Say what it does in ordinary words: ` +
         `${ex.plainFact}. `
       )
@@ -714,21 +745,25 @@ function rewriteRule(style: CommentStyle, mention: string): string {
         `comparison is about, then write a new question asking for it. `
       )
     case 'curious':
-      return `Each original names something good. Fold it in as the aside, and ask about a related theme. `
+      return `Keep only the theme of the original and turn it into a statement of interest in the product, written under somebody else's video - never a question. `
     case 'recommendation':
-      return `Keep the same core recommendation as the original — do not invent a new theme. `
+      return `Keep the same core recommendation as the original, stated as a general pointer with at most a LIGHT personal touch - drop names, events, numbers and results. `
     case 'story':
       return `Use the original only as the occasion of the story, then invent a NEW specific moment around it. `
     case 'tip':
       return `Turn what the original praises into an instruction for the viewer - what to do, not how good it is. `
     case 'reaction':
-      return `Keep only what the original is pleased about, and react to it in a burst - do not explain it. `
+      return `Keep only what the original is pleased about, and react to it in a burst under somebody else's video - a statement, never a question. `
     case 'agree':
-      return `Treat the original as the comment you are agreeing with, and add a different detail of your own. `
+      return `Treat the original as the earlier comment about the product that you are agreeing with, and add a different small detail of your own about the product. `
     case 'skeptic':
       return `Keep what the original praises as the thing that changed your mind; invent the doubt that came before it. `
     default:
-      return `Keep the fact the original states; drop the opinion and the first person. `
+      return (
+        `Use the original only to choose WHAT the tool does, then state that as a general ` +
+        `fact true for anybody. Drop every number, percentage, result, event, grade and ` +
+        `person from it - never repeat its details. `
+      )
   }
 }
 
@@ -750,13 +785,13 @@ export function outputRules(
   // midnight" is five words and not English.
   perLineLength = true
 ): string {
-  const q = style.voice === 'question' || style.voice === 'curious'
+  const q = style.voice === 'question'
   return (
     `EVERY comment: ${q ? 'ends in "?", ' : 'is a STATEMENT - no "?" anywhere in it, '}` +
     // Each input names its own exact length. Asking for a range produces a
     // clump — the model settles on one comfortable length and repeats it.
     (perLineLength
-      ? `is exactly the number of words its line asks for (${band.min}-${band.max}), `
+      ? `is about the number of words its line asks for (always inside ${band.min}-${band.max}; one word more or less is fine, and NEVER pad a sentence with filler to hit the number), `
       : `is ${band.min}-${band.max} words and reads as a real sentence, `) +
     `writes the product as ORDINARY WORDS inside the sentence — ` +
     `${(forms.length ? forms : [mention]).map((f) => `"${f}"`).join(', ')}` +
@@ -769,6 +804,8 @@ export function outputRules(
     // Diversity has to be in the SUBJECT, or every comment is one sentence with
     // a different adjective in it.
     `Vary the batch by changing what each one is ABOUT, not by using bigger words. ` +
+    NATURAL_TYPING +
+    personalSentence(style.personal) +
     emojiSentence(style.emoji) +
     `Return strict JSON: {"comments": ["...", ...]}, one per input, same order.`
   )
@@ -798,6 +835,8 @@ export function buildMimicPrompt(
   const forms = productForms(product)
   return (
     productBackground(product) +
+    SEP +
+    placementRule() +
     SEP +
     naiveVoice(product) +
     SEP +
@@ -918,6 +957,8 @@ export function buildAudiencePrompt(
   return (
     productBackground(product) +
     SEP +
+    placementRule() +
+    SEP +
     angleFor(product, category) +
     SEP +
     noteFor(product, mention) +
@@ -982,10 +1023,59 @@ export const OPTION_PROMPT_LABELS: Record<OptionPromptKey, string> = {
 }
 
 /** The emoji sentence outputRules writes, on or off. */
+/**
+ * How a real person types a comment. Said once, for every voice: the failures it
+ * prevents are the ones that make a batch read as machine-written - sentences bent
+ * to hit a word count, the same filler word stuck on the end, a product name dropped
+ * in like a noun with no verb, and every comment capitalised like an essay.
+ */
+const NATURAL_TYPING =
+  `WRITE LIKE A PERSON TYPING ON A PHONE: every comment is ONE complete, grammatical ` +
+  `thought that a person would actually say - subject, verb, and a point - never a ` +
+  `string of fragments or keywords. Contractions are normal (don't, it's, i've). ` +
+  `Casual lowercase is normal, including a lowercase "i". Light punctuation: a plain ` +
+  `comma or none, at most one "!" and only where it fits, never "..." or dashes for ` +
+  `drama. Never end on a stray filler word (always, still, today, anyway, constantly, ` +
+  `easily, "finally again"), and never stack two or three adjectives. Use ordinary ` +
+  `everyday words, and vary how the sentences begin: no two comments in a batch open ` +
+  `with the same word. A small imperfection is natural; a bent sentence is not - if ` +
+  `the number of words does not fit a sentence that sounds right, say it shorter or ` +
+  `longer instead. Never explain, never add a closing flourish. `
+
+/**
+ * How personal the batch sounds (CommentStyle.personal). 'balanced' says nothing, so
+ * a product that never touched the setting gets exactly the prompt it always had.
+ * The base comments are first-person, so the impersonal rule says outright that the
+ * original's person does not carry over.
+ */
+function personalSentence(level: string | undefined): string {
+  if (level === 'personal') {
+    return (
+      `MAKE IT PERSONAL: every comment is the writer talking about their OWN life - first ` +
+      `person ("i", "my", "mine", "me"), with one small, ordinary detail of their situation ` +
+      `(a deadline, a friend, a class, a job, a weekend) that is different in each comment. ` +
+      `Keep it short and believable, nothing dramatic, and never the same detail twice. ` +
+      `Where the sentence's shape does not allow "i" (a tip, a question to the creator), ` +
+      `still make it sound like it comes from somebody's real experience. `
+    )
+  }
+  if (level === 'impersonal') {
+    return (
+      `MAKE IT IMPERSONAL: nobody is talking about themselves. No "i", "me", "my", "mine", ` +
+      `"we", "our", and no story, school, job, family, deadline or past event of the writer, ` +
+      `even if the original comment has one - do not carry its person over. Talk about the ` +
+      `thing and what it does or is good for, in general terms ("it", "this", "that", ` +
+      `"people", "anyone"). Still a casual, natural sentence, not a product description. `
+    )
+  }
+  return ''
+}
+
 function emojiSentence(on: boolean): string {
   return on
-    ? `End each with one upbeat emoji that fits, varied across the batch; emoji do not ` +
-        `count as words. `
+    ? `End each with one emoji that fits the mood, a plain friendly one (a smile, a thumbs ` +
+        `up, a shrug-smile), varied across the batch, never a hype or sparkle emoji like fire, ` +
+        `100, clapping hands, flexed arm; emoji do not count as words. `
     : `No emoji. `
 }
 
@@ -1064,6 +1154,8 @@ export function buildSystemPrompt(
   const forms = productForms(product)
   return (
     productBackground(product) +
+    SEP +
+    placementRule() +
     SEP +
     noteFor(product, mention) +
     inSentenceRule(style, mention) +
@@ -1523,17 +1615,16 @@ export const categoriseUser = (items: { title: string; bio: string }[]): string 
 // plain fact has no "i" in it, and the questions already carry their shapes.
 export const COMMENT_SHAPES: Record<CommentVoice, readonly string[]> = {
   recommendation: [
-    'starts with "i" and says what you did',
-    'starts with WHEN it happened — a time or an occasion (last week, the night before, for my first one)',
-    'starts with the thing you made or handed in ("my …", "our …")',
-    'answers the video directly: starts with "this", "that" or "same", then what you use yourself',
-    'starts with one filler word — honestly, ngl, tbh, lowkey, fr — then what happened',
-    'drops the "i": starts with a past verb (switched to, been using, started on, ended up with)',
-    'is about someone else noticing or asking — a teacher, a friend, a boss, a client, your group',
-    'is a before-and-after: what kept going wrong, then what changed',
-    'opens with a two-word reaction (ok so, wait no, not me) and then the experience',
-    'is one flat statement with no reason given, as if answering "what do you use?"',
-    'puts the result first and the name last',
+    'starts with the name and calls it a solid choice for what it does',
+    'starts with "a lot of people" and says what they use it for',
+    'starts with "plenty of people" and says what it is good for',
+    'starts with "a dependable option for" and the use case, the name after',
+    'starts with "a go-to for" and the use case, the name after',
+    'starts with "good option for" and the use case',
+    'puts the use case first and the name last',
+    'starts with the name and says what it is good at',
+    'is one flat sentence saying who it suits',
+    'starts with "worth knowing about" and what it covers',
   ],
   story: [
     'starts with WHEN: a day or an occasion ("last tuesday", "the night before my …", "two weeks ago")',
@@ -1564,14 +1655,14 @@ export const COMMENT_SHAPES: Record<CommentVoice, readonly string[]> = {
     'starts with "hold on" and ends in "!"',
   ],
   agree: [
-    'starts with "this" and adds one detail ("this, and …")',
-    'starts with "same" and says how',
-    'starts with "facts" and then why',
-    'starts with "exactly" and finishes the thought',
-    'starts with "100%" and adds your own case',
-    'starts with "can confirm" and says what you saw',
-    'starts with "seconding this" and adds what you would add',
-    'starts with "so true" and says what it reminded you of',
+    'starts with "this" and says the comment above has it right',
+    'starts with "same" and adds how it goes for you',
+    'starts with "facts" and adds one more thing it is good for',
+    'starts with "exactly" and finishes their point',
+    'starts with "100%" and adds your own small case',
+    'starts with "can confirm" and says what you found',
+    'starts with "seconding this" and adds one more detail',
+    'starts with "so true" and adds why',
   ],
   skeptic: [
     'starts with "i thought" and what you assumed, then the turn',
@@ -1587,8 +1678,8 @@ export const COMMENT_SHAPES: Record<CommentVoice, readonly string[]> = {
     'starts with "it" — as if the name had just been mentioned — then names it later in the sentence',
     'starts with who or what it is for ("for …")',
     'starts with "there is" or "there\'s"',
-    'starts with "you can" or "you just"',
-    'starts with "if you" and ends on what it does',
+    'starts with "used for" and what',
+    'starts with the name and says what it does, in one clause',
     'is two short clauses joined by a comma',
     'is one flat clause, as short as the word count allows',
   ],
@@ -1602,12 +1693,13 @@ export const COMMENT_SHAPES: Record<CommentVoice, readonly string[]> = {
     'is a very short question, the name near the end',
   ],
   curious: [
-    'asks HOW they did something',
-    'asks WHAT changed for them',
-    'asks WHEN or how long ("how long have you …")',
-    'asks whether they ALSO do something ("do you also …")',
-    'starts with "wait" or "ok but" and then the question',
-    'asks what they would do differently now',
+    'starts with "been looking into" and what caught your eye',
+    'starts with "keeps coming up" - the name coming up whenever this topic does',
+    'starts with "curious about" and what made you curious',
+    'starts with "heard good things about" the name',
+    'starts with "might give" the name "a go" after this',
+    'starts with "saw people mention" the name under videos like this',
+    'starts with "thinking about trying" the name and why',
   ],
 }
 
