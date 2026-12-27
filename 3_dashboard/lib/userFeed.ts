@@ -1,4 +1,5 @@
-import { parsePostedDate } from './cluster'
+import { parsePostedDate } from './cluster'
+import { penalisedRank } from './clusterMix'
 import {
   DATE_CLUSTER_COUNT,
   GENRES,
@@ -75,7 +76,8 @@ function chunk(idx: number, total: number, n: number): number {
 function forPlatform<T extends FeedVideo>(
   base: T[],
   skip: (v: T) => boolean,
-  perPlatform: number
+  perPlatform: number,
+  photoPenalty = 1
 ): (T & FeedPlacement)[] {
   const placement = new Map<string, FeedPlacement>()
   const place = (url: string): FeedPlacement => {
@@ -89,7 +91,11 @@ function forPlatform<T extends FeedVideo>(
 
   const ranked = base
     .filter((v) => Number(v.search_rank) > 0)
-    .sort((a, b) => Number(a.search_rank) - Number(b.search_rank))
+    .sort(
+      (a, b) =>
+        penalisedRank(a.url, Number(a.search_rank), photoPenalty) -
+        penalisedRank(b.url, Number(b.search_rank), photoPenalty)
+    )
   ranked.forEach((v, i) => {
     const p = place(v.url)
     p.rankCluster = chunk(i, ranked.length, RANK_CLUSTER_COUNT)
@@ -253,7 +259,9 @@ export function buildUserFeed<T extends FeedVideo>(
    */
   weights: Record<string, number> = genreWeights(null),
   /** Genres of this worker's recent clicks per platform, newest first. */
-  history: Record<string, string[]> = {}
+  history: Record<string, string[]> = {},
+  /** Photos' search ranks are scaled by this (lib/clusterMix); 1 = no penalty. */
+  photoPenalty = 1
 ): { served: (T & FeedPlacement)[]; remaining: Record<string, number> } {
   const byPlatform = new Map<string, T[]>()
   for (const v of videos) {
@@ -298,7 +306,7 @@ export function buildUserFeed<T extends FeedVideo>(
       // nothing to make up the difference. The scheduler takes the ratio AND
       // hands unused slots back; this only has to make sure each genre has
       // enough ordered to fill the list on its own if it must.
-      ordered.set(g, forPlatform(rows, skip, perPlatform))
+      ordered.set(g, forPlatform(rows, skip, perPlatform, photoPenalty))
     }
     served.push(...interleaveByWeight(ordered, weights, perPlatform, history[key] ?? []))
     remaining[key] = list.reduce((n, v) => (skip(v) ? n : n + 1), 0)

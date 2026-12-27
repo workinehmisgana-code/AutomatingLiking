@@ -106,3 +106,40 @@ export function mixOrderings<T extends { url: string }>(
   }
   return out
 }
+
+/**
+ * PHOTO POSTS RANK LATER. A photo's search rank is multiplied by this factor wherever links are
+ * ordered by search rank (the admin table's clusters and both worker feeds), so with 3 a photo
+ * found at rank 5 is placed like a video at rank 15. 1 = no penalty (the default).
+ */
+export const DEFAULT_PHOTO_PENALTY = 1
+export const MAX_PHOTO_PENALTY = 50
+
+export function clampPhotoPenalty(n: unknown): number {
+  if (n === null || n === undefined || (typeof n === 'string' && n.trim() === '')) return DEFAULT_PHOTO_PENALTY
+  const v = Number(n)
+  if (!Number.isFinite(v)) return DEFAULT_PHOTO_PENALTY
+  return Math.max(1, Math.min(MAX_PHOTO_PENALTY, Math.round(v * 100) / 100))
+}
+
+/**
+ * A photo by its URL alone (TikTok /photo/, Instagram /p/). The URL is what the feeds have to
+ * hand, so the admin table uses the same test and its cluster numbers match what is served.
+ */
+export function isPhotoUrl(url: string): boolean {
+  return /tiktok\.com\/@[^/]+\/photo\//i.test(url) || /instagram\.com\/(?:[^/]+\/)?p\//i.test(url)
+}
+
+/** The search rank a link is ordered by: photos' ranks scaled up by `factor`. */
+export function penalisedRank(url: string, rank: number, factor: number): number {
+  return factor > 1 && rank > 0 && isPhotoUrl(url) ? rank * factor : rank
+}
+
+/** Copies of the rows with photos' search_rank scaled; the input itself when there is no penalty. */
+export function withPhotoPenalty<T extends { url?: unknown; search_rank?: unknown }>(rows: T[], factor: number): T[] {
+  if (!(factor > 1)) return rows
+  return rows.map((v) => {
+    const r = Number(v.search_rank)
+    return r > 0 && isPhotoUrl(String(v.url ?? '')) ? { ...v, search_rank: r * factor } : v
+  })
+}

@@ -1,14 +1,19 @@
 import { NextResponse, type NextRequest } from 'next/server'
 import { headers } from 'next/headers'
 import { auth } from '@/lib/auth'
-import { isAdminEmail } from '@/lib/config'
+import { isAdminEmail, isGenre } from '@/lib/config'
 import {
   getOurRatioMinComments,
   getOurRatioRetirePct,
   getOurRatioRetiredUrls,
+  getOurRatioRules,
+  getOurRatioRuleFor,
+  resetOurRatioRule,
   setOurRatioMinComments,
   setOurRatioRetirePct,
 } from '@/lib/db'
+import { getPoolGenreIndex } from '@/lib/videos'
+import { ensureGenreRegistry } from '@/lib/genreStore'
 
 export const dynamic = 'force-dynamic'
 
@@ -25,23 +30,39 @@ async function admin(): Promise<boolean> {
   return isAdminEmail(session?.user?.email)
 }
 
-export async function GET() {
+// With a genre (?genre= / body.genre): that genre's own rule — its own percentage and/or minimum
+// where saved, the shared one where not — and `retired` counts only that genre's links.
+// Without: the shared rule, counting the genres that follow it.
+async function state(genre?: string) {
+  await ensureGenreRegistry().catch(() => [])
+  const { shared, byGenre } = await getOurRatioRules()
+  const mine = genre ? await getOurRatioRuleFor(genre) : { ...shared, own: { pct: false, min: false } }
+  const urls = mine.pct > 0 ? await getOurRatioRetiredUrls(mine.pct, mine.min).catch(() => [] as string[]) : []
+  const idx = await getPoolGenreIndex()
+  const retired = urls.filter((u) => {
+    const g = idx.get(u) ?? 'humanizer'
+    return genre ? g === genre : !byGenre[g]
+  }).length
+  return { pct: mine.pct, minComments: mine.min, retired, own: mine.own, shared }
+}
+
+export async function GET(req: NextRequest) {
   if (!(await admin())) return NextResponse.json({ error: 'Forbidden' }, { status: 403 })
-  const pct = await getOurRatioRetirePct().catch(() => 0)
-  const minComments = await getOurRatioMinComments().catch(() => 0)
-  const retired = pct > 0 ? (await getOurRatioRetiredUrls(pct).catch(() => [])).length : 0
-  return NextResponse.json({ pct, minComments, retired })
+  const g = req.nextUrl.searchParams.get('genre')
+  await ensureGenreRegistry().catch(() => [])
+  return NextResponse.json(await state(isGenre(g) ? g : undefined))
 }
 
 export async function POST(req: NextRequest) {
   if (!(await admin())) return NextResponse.json({ error: 'Forbidden' }, { status: 403 })
-  const body = (await req.json().catch(() => ({}))) as { pct?: unknown; minComments?: unknown }
+  const body = (await req.json().catch(() => ({}))) as { pct?: unknown; minComments?: unknown; genre?: unknown; reset?: unknown }
   try {
-    const pct = body.pct === undefined ? await getOurRatioRetirePct() : await setOurRatioRetirePct(body.pct)
-    const minComments =
-      body.minComments === undefined ? await getOurRatioMinComments() : await setOurRatioMinComments(body.minComments)
-    const retired = pct > 0 ? (await getOurRatioRetiredUrls(pct).catch(() => [])).length : 0
-    return NextResponse.json({ ok: true, pct, minComments, retired })
+    await ensureGenreRegistry().catch(() => [])
+    const genre = isGenre(body.genre) ? body.genre : undefined
+    if (genre && body.reset === true) await resetOurRatioRule(genre)
+    if (body.pct !== undefined) await setOurRatioRetirePct(body.pct, genre)
+    if (body.minComments !== undefined) await setOurRatioMinComments(body.minComments, genre)
+    return NextResponse.json({ ok: true, ...(await state(genre)) })
   } catch (e) {
     return NextResponse.json({ error: String(e) }, { status: 500 })
   }

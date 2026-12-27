@@ -93,10 +93,11 @@ export async function POST(req: NextRequest) {
     // entirely when the master switch is OFF (the default) or when this one
     // platform's switch is off — platforms are enforced independently.
     if (platform) {
-      const { limit, windowMs, enforced } = await getEffectivePlatformLimit(platform)
+      const linkGenre = await genreOfUrl(url).catch(() => DEFAULT_GENRE)
+      const { limit, windowMs, enforced, custom } = await getEffectivePlatformLimit(platform, linkGenre)
       // A test account is never held by the hourly limits.
       if (enforced && limit > 0 && !(await isTestUser(userId).catch(() => false))) {
-        const recent = await countRecentClicks(userId, platform, windowMs)
+        const recent = await countRecentClicks(userId, platform, windowMs, custom ? linkGenre : undefined)
         if (recent >= limit) {
           return NextResponse.json(
             { error: 'Hourly limit reached for this platform', code: 'RATE_LIMIT' },

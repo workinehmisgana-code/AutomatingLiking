@@ -111,6 +111,46 @@ interface ChannelRank {
   added: boolean
 }
 
+// ── Resuming ⬇ Extract new videos ─────────────────────────────────────────────
+// Where a run over a given list of channels got to, kept in localStorage. The key is a hash of
+// the channels in order, so changing the filter or re-ranking (a different list or order) starts
+// a fresh run rather than resuming at a meaningless position.
+interface SavedExtract {
+  offset: number
+  found: number
+  failed: number
+  at: number
+}
+function extractKey(handles: string[]): string {
+  let h = 5381
+  for (const x of handles) for (let i = 0; i < x.length; i++) h = ((h * 33) ^ x.charCodeAt(i)) >>> 0
+  return `verifyExtract:${handles.length}:${h}`
+}
+function readExtractProgress(handles: string[]): SavedExtract | null {
+  try {
+    const raw = localStorage.getItem(extractKey(handles))
+    if (!raw) return null
+    const p = JSON.parse(raw) as SavedExtract
+    return p && p.offset > 0 && p.offset < handles.length ? p : null
+  } catch {
+    return null
+  }
+}
+function writeExtractProgress(handles: string[], p: Omit<SavedExtract, 'at'>) {
+  try {
+    localStorage.setItem(extractKey(handles), JSON.stringify({ ...p, at: Date.now() }))
+  } catch {
+    /* storage full or blocked: resuming is a convenience */
+  }
+}
+function clearExtractProgress(handles: string[]) {
+  try {
+    localStorage.removeItem(extractKey(handles))
+  } catch {
+    /* ignore */
+  }
+}
+
 export default function VerifyLinks({
   genre,
 }: {
@@ -1319,6 +1359,10 @@ export default function VerifyLinks({
     if (!subset && (!ranked || ranked.length === 0)) return
     const pick = subset ?? extractable
     const handles = pick.map((c) => c.handle)
+    // A run that stopped half way (error, Stop, closed tab) is remembered in this browser, keyed
+    // to the exact list of channels, so the next press can pick up where it left off.
+    const saved = handles.length > 0 ? readExtractProgress(handles) : null
+    let resumed = false
     const narrowed = subset ? true : channelsFiltered
     const cannotList = subset ? subset.filter((c) => c.platform !== 'tiktok').length : unlistable
     // Never a silent return. A button press that produces nothing at all is
@@ -1335,7 +1379,25 @@ export default function VerifyLinks({
       )
       return
     }
-    if (!confirm(
+    if (saved) {
+      const when = new Date(saved.at).toLocaleString()
+      resumed = confirm(
+        `The last run over these ${handles.length.toLocaleString()} channel(s) stopped at channel ` +
+        `${saved.offset.toLocaleString()} of ${handles.length.toLocaleString()} (${when}), with ` +
+        `${saved.found.toLocaleString()} new link(s) already staged.\n\n` +
+        'OK = RESUME from channel ' + (saved.offset + 1).toLocaleString() + '\n' +
+        'Cancel = more options'
+      )
+      if (!resumed) {
+        if (!confirm(
+          `Extract from the START instead (all ${handles.length.toLocaleString()} channels again)?\n\n` +
+          'Links already staged stay; the channels are simply checked once more.\n\n' +
+          'OK = start over\nCancel = do nothing'
+        )) return
+        clearExtractProgress(handles)
+      }
+    }
+    if (!resumed && !saved && !confirm(
       `Check ${handles.length.toLocaleString()}` +
       `${narrowed ? ' filtered' : ''} TikTok channel(s) for new videos?\n\n` +
       (cannotList
@@ -1351,10 +1413,12 @@ export default function VerifyLinks({
 
     stopExtract.current = false
     setExtracting(true)
-    setExDone(0); setExNew(0); setExFailed(0)
+    let offset = resumed && saved ? saved.offset : 0
+    let found = resumed && saved ? saved.found : 0
+    let failed = resumed && saved ? saved.failed : 0
+    setExDone(offset); setExNew(found); setExFailed(failed)
     setExTotal(handles.length)
-    setExNote('Starting…')
-    let offset = 0, found = 0, failed = 0
+    setExNote(resumed ? `Resuming from channel ${(offset + 1).toLocaleString()}…` : 'Starting…')
     // Which channels answered with nothing, so a small hand-picked run can say
     // which one rather than how many.
     const emptyHandles: string[] = []
@@ -1391,6 +1455,10 @@ export default function VerifyLinks({
         }
         setExDone(offset); setExNew(found); setExFailed(failed)
         setExTotal(Number(d.total) || handles.length)
+        // Remembered after EVERY batch, so whatever ends the run (an error, Stop, a closed tab)
+        // leaves a place to resume from. A finished run clears it just below.
+        if (d.done) clearExtractProgress(handles)
+        else writeExtractProgress(handles, { offset, found, failed })
         setExNote(
           `${found.toLocaleString()} new link(s) staged so far` +
           (older ? ` — ${older.toLocaleString()} older one(s) passed over` : '') +

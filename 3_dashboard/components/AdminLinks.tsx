@@ -18,6 +18,7 @@ import {
   GENRE_LABELS,
   DEFAULT_GENRE,
   audiencesForGenre,
+  retiresHere,
 } from '@/lib/config'
 
 // Default (px) widths for the resizable columns; the Link column flexes to fill.
@@ -894,6 +895,11 @@ export default function AdminLinks({
   const [dateShare, setDateShare] = useState('')
   const [savedShare, setSavedShare] = useState<number | null>(null)
   const [savingShare, setSavingShare] = useState(false)
+  // Photos' search ranks are multiplied by this before the rank clusters are cut, so photos land
+  // in later clusters (1 = no penalty). Saved on its own, apart from the date share.
+  const [photoPenalty, setPhotoPenalty] = useState('')
+  const [savedPenalty, setSavedPenalty] = useState<number | null>(null)
+  const [savingPenalty, setSavingPenalty] = useState(false)
   // Everything occasional — exports, title tools, the block list, the
   // pipeline controls, the rank/date mix — is one toggle away rather than
   // permanently on screen. Six stacked bands of controls used to push the
@@ -907,9 +913,33 @@ export default function AdminLinks({
           setSavedShare(d.dateShare)
           setDateShare(String(d.dateShare))
         }
+        if (typeof d?.photoPenalty === 'number') {
+          setSavedPenalty(d.photoPenalty)
+          setPhotoPenalty(String(d.photoPenalty))
+        }
       })
       .catch(() => {})
   }, [])
+  async function savePenalty() {
+    setSavingPenalty(true)
+    try {
+      const res = await fetch('/api/admin/cluster-mix', {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ photoPenalty: photoPenalty.trim() === '' ? null : Number(photoPenalty) }),
+      })
+      const d = await res.json()
+      if (typeof d?.photoPenalty === 'number') {
+        setSavedPenalty(d.photoPenalty)
+        setPhotoPenalty(String(d.photoPenalty))
+        router.refresh()
+      }
+    } catch {
+      /* leave the field as typed */
+    } finally {
+      setSavingPenalty(false)
+    }
+  }
   async function saveShare() {
     setSavingShare(true)
     try {
@@ -1196,7 +1226,7 @@ export default function AdminLinks({
   const retireSet = useMemo(() => new Set(retirePlatforms), [retirePlatforms])
   const anyRetireOn = retireSet.size > 0
   const isRetired = (l: LinkRow) =>
-    Boolean(l.ratioRetired) || (retireSet.has(l.platform) && clicksOf(l) >= l.retireAt)
+    Boolean(l.ratioRetired) || (retiresHere(retireSet, l.genre ?? 'humanizer', l.platform) && clicksOf(l) >= l.retireAt)
 
   async function setBlocked(url: string, block: boolean, skipConfirm = false) {
     if (block && !skipConfirm && !confirm('Block this link forever? It stays hidden from all users even if a future upload re-adds it. (It is not deleted — you can unblock later.)')) return
@@ -2746,7 +2776,7 @@ export default function AdminLinks({
           className={`flex items-center gap-2 text-sm ${anyRetireOn ? 'text-zinc-300' : 'text-zinc-600'}`}
           title={
             anyRetireOn
-              ? `Links retire on: ${retirePlatforms.map((p) => labelFor(p)).join(', ')}. Other platforms never retire.`
+              ? `Links retire on: ${retirePlatforms.filter((p) => !p.includes('|')).map((p) => labelFor(p)).join(', ')}. Other platforms never retire (a genre with its own rules is set under Settings → Link limits).`
               : 'No link is retired — “Enforce link quota limits” is off, or every platform’s retirement switch is off. (The per-platform hourly quotas are separate and still apply.)'
           }
         >
@@ -3428,6 +3458,42 @@ export default function AdminLinks({
                   className="text-[11px] font-medium rounded px-1.5 py-0.5 border border-sky-600/60 bg-sky-600/20 text-sky-200 hover:bg-sky-600/30 disabled:opacity-40 disabled:hover:bg-sky-600/20 transition-colors"
                 >
                   {savingShare ? '…' : 'save'}
+                </button>
+              </div>
+              {/* Photos rank later in the search-rank clusters. */}
+              <div
+                title={
+                  'A photo post\'s SEARCH RANK is multiplied by this before the rank clusters are ' +
+                  'cut, so with 3 a photo found at rank 5 is placed like a video at rank 15. ' +
+                  '1 = no penalty. Applies to the app, the web dashboard and the cluster numbers ' +
+                  'in this table (photos are told apart by their URL: TikTok /photo/, Instagram /p/). ' +
+                  'Clearing the box restores 1.'
+                }
+                className="flex items-center gap-1.5 text-xs rounded-lg px-2.5 py-1 border border-zinc-700 bg-zinc-900"
+              >
+                <span className="text-zinc-400">photo rank ×</span>
+                <input
+                  type="number"
+                  min={1}
+                  max={50}
+                  step={0.5}
+                  value={photoPenalty}
+                  onChange={(e) => setPhotoPenalty(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') void savePenalty()
+                  }}
+                  className="w-14 bg-zinc-950 border border-zinc-700 rounded px-1.5 py-0.5 text-center tabular-nums text-zinc-100 focus:outline-none focus:border-sky-500"
+                />
+                <button
+                  type="button"
+                  onClick={() => void savePenalty()}
+                  disabled={
+                    savingPenalty ||
+                    (photoPenalty.trim() === '' ? 1 : Number(photoPenalty)) === savedPenalty
+                  }
+                  className="text-[11px] font-medium rounded px-1.5 py-0.5 border border-sky-600/60 bg-sky-600/20 text-sky-200 hover:bg-sky-600/30 disabled:opacity-40 disabled:hover:bg-sky-600/20 transition-colors"
+                >
+                  {savingPenalty ? '…' : 'save'}
                 </button>
               </div>
             </div>

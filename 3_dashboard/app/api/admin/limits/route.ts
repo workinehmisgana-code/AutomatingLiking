@@ -1,13 +1,15 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { headers } from 'next/headers'
 import { auth } from '@/lib/auth'
-import { isAdminEmail, CLICK_PLATFORMS } from '@/lib/config'
+import { isAdminEmail, isGenre, CLICK_PLATFORMS } from '@/lib/config'
 import {
   getPlatformLimits,
   setPlatformLimit,
   setPlatformEnabled,
   setPlatformRetireEnabled,
   setPlatformHarvestEnabled,
+  setPlatformRetireParams,
+  resetGenreLimits,
 } from '@/lib/db'
 
 export const dynamic = 'force-dynamic'
@@ -20,10 +22,13 @@ async function requireAdmin(): Promise<boolean> {
 // GET — every platform's { limit, windowMs, enabled, retireEnabled,
 // harvestEnabled }. There is no global master switch: each platform is governed
 // entirely by its own flags.
-export async function GET() {
+export async function GET(req: NextRequest) {
   if (!(await requireAdmin())) return NextResponse.json({ error: 'Forbidden' }, { status: 403 })
   try {
-    const limits = await getPlatformLimits()
+    // ?genre=website: that genre's rules (its own where it has them, the shared ones
+    // where it does not, each marked `custom`). No genre: the shared rules.
+    const g = req.nextUrl.searchParams.get('genre')
+    const limits = await getPlatformLimits(isGenre(g) ? g : undefined)
     return NextResponse.json({ limits })
   } catch (e) {
     return NextResponse.json({ error: String(e) }, { status: 500 })
@@ -45,15 +50,45 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ error: 'Invalid JSON' }, { status: 400 })
   }
 
+  // `genre`: the change is that genre's own, leaving every other genre and the shared
+  // rules alone. Absent: the shared rules, as before. `reset: true` (with a genre) drops
+  // the genre's own rule for the platform, or for every platform when none is named.
+  const genre = isGenre(b?.genre) ? (b.genre as string) : undefined
   const platformArg = String(b?.platform ?? '').trim()
+  if (genre && b?.reset === true) {
+    try {
+      await resetGenreLimits(genre, platformArg || undefined)
+      return NextResponse.json({ ok: true, limits: await getPlatformLimits(genre) })
+    } catch (e) {
+      return NextResponse.json({ error: String(e) }, { status: 500 })
+    }
+  }
   const knownPlatform = CLICK_PLATFORMS.includes(platformArg as (typeof CLICK_PLATFORMS)[number])
+
+  // Per-platform RETIREMENT NUMBERS — { platform, retireDivisor, retireMin }: likes / divisor = users
+  // needed (0 = a flat number), never fewer than retireMin. Clamped on save.
+  if (platformArg && (b?.retireDivisor !== undefined || b?.retireMin !== undefined)) {
+    if (!knownPlatform) return NextResponse.json({ error: 'Unknown platform' }, { status: 400 })
+    try {
+      const cur = (await getPlatformLimits(genre))[platformArg]
+      await setPlatformRetireParams(
+        platformArg,
+        b.retireDivisor ?? cur?.retireDivisor,
+        b.retireMin ?? cur?.retireMin,
+        genre
+      )
+      return NextResponse.json({ ok: true, limits: await getPlatformLimits(genre) })
+    } catch (e) {
+      return NextResponse.json({ error: String(e) }, { status: 500 })
+    }
+  }
 
   // Per-platform AUTOMATIC CHANNEL EXTRACTION toggle — { platform, harvestEnabled }.
   if (platformArg && typeof b?.harvestEnabled === 'boolean') {
     if (!knownPlatform) return NextResponse.json({ error: 'Unknown platform' }, { status: 400 })
     try {
-      await setPlatformHarvestEnabled(platformArg, b.harvestEnabled)
-      return NextResponse.json({ ok: true, limits: await getPlatformLimits() })
+      await setPlatformHarvestEnabled(platformArg, b.harvestEnabled, genre)
+      return NextResponse.json({ ok: true, limits: await getPlatformLimits(genre) })
     } catch (e) {
       return NextResponse.json({ error: String(e) }, { status: 500 })
     }
@@ -63,8 +98,8 @@ export async function POST(req: NextRequest) {
   if (platformArg && typeof b?.retireEnabled === 'boolean') {
     if (!knownPlatform) return NextResponse.json({ error: 'Unknown platform' }, { status: 400 })
     try {
-      await setPlatformRetireEnabled(platformArg, b.retireEnabled)
-      return NextResponse.json({ ok: true, limits: await getPlatformLimits() })
+      await setPlatformRetireEnabled(platformArg, b.retireEnabled, genre)
+      return NextResponse.json({ ok: true, limits: await getPlatformLimits(genre) })
     } catch (e) {
       return NextResponse.json({ error: String(e) }, { status: 500 })
     }
@@ -74,8 +109,8 @@ export async function POST(req: NextRequest) {
   if (platformArg && typeof b?.enabled === 'boolean') {
     if (!knownPlatform) return NextResponse.json({ error: 'Unknown platform' }, { status: 400 })
     try {
-      await setPlatformEnabled(platformArg, b.enabled)
-      return NextResponse.json({ ok: true, limits: await getPlatformLimits() })
+      await setPlatformEnabled(platformArg, b.enabled, genre)
+      return NextResponse.json({ ok: true, limits: await getPlatformLimits(genre) })
     } catch (e) {
       return NextResponse.json({ error: String(e) }, { status: 500 })
     }
@@ -92,8 +127,8 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ error: 'Invalid limit or window' }, { status: 400 })
   }
   try {
-    await setPlatformLimit(platform, limit, windowMs)
-    return NextResponse.json({ ok: true, limits: await getPlatformLimits() })
+    await setPlatformLimit(platform, limit, windowMs, genre)
+    return NextResponse.json({ ok: true, limits: await getPlatformLimits(genre) })
   } catch (e) {
     return NextResponse.json({ error: String(e) }, { status: 500 })
   }

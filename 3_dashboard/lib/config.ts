@@ -202,17 +202,59 @@ export const RETIRE_MIN_TIKTOK_YT = 5
 //   • Instagram : always INSTAGRAM_RETIRE_AFTER_USERS (5)
 //   • other     : RETIRE_AFTER_USERS
 // Zero/unknown engagement lands on the floor (5).
-export function retireThreshold(platform: string, engagement: number): number {
-  if (platform === 'instagram') return INSTAGRAM_RETIRE_AFTER_USERS
+export function retireThreshold(platform: string, engagement: number, params?: RetireParams): number {
+  const { divisor, floor } = params ?? defaultRetireParams(platform)
+  // No divisor: one flat number of users, whatever the engagement.
+  if (!(divisor > 0)) return floor
   const e = Number.isFinite(engagement) && engagement > 0 ? engagement : 0
-  const tier = (div: number) => {
-    const base = Math.floor(e / div)
-    if (base <= RETIRE_AFTER_USERS) return Math.max(RETIRE_MIN_TIKTOK_YT, base)
-    return Math.max(RETIRE_AFTER_USERS, Math.floor(e / (div * 4)))
+  const base = Math.floor(e / divisor)
+  if (base <= RETIRE_AFTER_USERS) return Math.max(floor, base)
+  return Math.max(RETIRE_AFTER_USERS, floor, Math.floor(e / (divisor * 4)))
+}
+
+/**
+ * The two numbers a platform's retirement is made of, editable per platform (and per genre)
+ * under Settings -> Link limits per platform. `divisor` 0 = a flat number of users (`floor`).
+ * The defaults are exactly what the numbers were before they could be edited.
+ */
+export interface RetireParams {
+  divisor: number
+  floor: number
+}
+
+export function defaultRetireParams(platform: string): RetireParams {
+  if (platform === 'tiktok') return { divisor: 5, floor: RETIRE_MIN_TIKTOK_YT }
+  if (platform === 'youtube_shorts' || platform === 'youtube_videos') return { divisor: 50, floor: RETIRE_MIN_TIKTOK_YT }
+  if (platform === 'instagram') return { divisor: 0, floor: INSTAGRAM_RETIRE_AFTER_USERS }
+  return { divisor: 0, floor: RETIRE_AFTER_USERS }
+}
+
+export function clampRetireParams(divisor: unknown, floor: unknown, fallback: RetireParams): RetireParams {
+  const int = (v: unknown, d: number, lo: number, hi: number) => {
+    const n = Math.round(Number(v))
+    return Number.isFinite(n) ? Math.min(hi, Math.max(lo, n)) : d
   }
-  if (platform === 'tiktok') return tier(5)
-  if (platform === 'youtube_shorts' || platform === 'youtube_videos') return tier(50)
-  return RETIRE_AFTER_USERS // other/unknown platforms
+  return { divisor: int(divisor, fallback.divisor, 0, 100000), floor: int(floor, fallback.floor, 1, 100000) }
+}
+
+/** Every platform's retirement numbers: the shared ones, and each genre's own where it has them. */
+export interface RetireTable {
+  shared: Record<string, RetireParams>
+  byGenre: Record<string, Record<string, RetireParams>>
+}
+
+/** The numbers for one link's genre and platform. */
+export function retireParamsFor(table: RetireTable | undefined, genre: string, platform: string): RetireParams {
+  return table?.byGenre[genre]?.[platform] ?? table?.shared[platform] ?? defaultRetireParams(platform)
+}
+
+/** The smallest number of users any rule in the table could retire a link at. */
+export function minRetireFloor(table: RetireTable | undefined): number {
+  const all: RetireParams[] = [
+    ...['tiktok', 'youtube_shorts', 'youtube_videos', 'instagram', 'other'].map((p) => table?.shared[p] ?? defaultRetireParams(p)),
+  ]
+  for (const g of Object.values(table?.byGenre ?? {})) all.push(...Object.values(g))
+  return Math.max(1, Math.min(...all.map((p) => p.floor)))
 }
 
 // ── Retire a TikTok link once OUR comments crowd it ─────────────────────
@@ -1628,6 +1670,32 @@ export interface PlatformLimit {
   enabled: boolean
   retireEnabled: boolean
   harvestEnabled: boolean
+  /** Retirement: likes ÷ this = users needed (0 = a flat number, retireMin). See retireThreshold. */
+  retireDivisor?: number
+  /** Retirement: never fewer distinct users than this (and the flat number when retireDivisor is 0). */
+  retireMin?: number
+  /** Set when read FOR A GENRE: true = this genre has its own value, false = it follows the shared one. */
+  custom?: boolean
+}
+
+/**
+ * Which platforms retire their links, as ONE set a caller can carry around: a plain
+ * platform name is the shared rule, and a genre that has retirement rules of its
+ * own adds "genre|*" (its own list follows) plus "genre|platform" for each platform
+ * it retires on. retiresHere reads it back.
+ */
+export function retireTokens(shared: Iterable<string>, byGenre: Record<string, Iterable<string>>): Set<string> {
+  const out = new Set<string>(shared)
+  for (const [g, list] of Object.entries(byGenre)) {
+    out.add(`${g}|*`)
+    for (const p of Array.from(list)) out.add(`${g}|${p}`)
+  }
+  return out
+}
+
+/** Does a link of this genre on this platform retire? */
+export function retiresHere(tokens: ReadonlySet<string>, genre: string, platform: string): boolean {
+  return tokens.has(`${genre}|*`) ? tokens.has(`${genre}|${platform}`) : tokens.has(platform)
 }
 
 // Default rule for every platform (used until the admin overrides it). Both

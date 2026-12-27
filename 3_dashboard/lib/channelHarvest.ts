@@ -56,7 +56,7 @@ import {
   setAppState,
   getHarvestPlatforms,
 } from './db'
-import { CHANNEL_SITE_PLATFORMS, DEFAULT_GENRE } from './config'
+import { CHANNEL_SITE_PLATFORMS, DEFAULT_GENRE, GENRES } from './config'
 
 /**
  * The share of a channel's links that must still be active for the automatic
@@ -190,17 +190,25 @@ export async function getLastHarvest(): Promise<LastRun | null> {
  * caller always gets an answer inside its own time limit.
  */
 export async function harvestOnce(deadline: number): Promise<HarvestResult> {
-  const [ranked, on] = await Promise.all([
+  const [ranked, shared] = await Promise.all([
     rankChannels(),
     getHarvestPlatforms().catch(() => new Set<string>()),
   ])
+  // Each genre's own switches where it has them (Settings → Link limits, genre switch
+  // on); a genre without its own follows the shared ones.
+  const onByGenre = new Map<string, Set<string>>()
+  for (const g of GENRES) {
+    onByGenre.set(g, await getHarvestPlatforms(g).catch(() => shared))
+  }
+  const on = new Set<string>(shared)
+  Array.from(onByGenre.values()).forEach((s) => s.forEach((p) => on.add(p)))
 
   // A channel belongs to a SITE while every switch is per click platform, and
   // for YouTube those are not the same thing: one channel's uploads are Shorts
   // and ordinary videos both, and which a new upload is cannot be known before
   // it is fetched. So a site is on while any of its click platforms is.
-  const siteIsOn = (site: string) =>
-    (CHANNEL_SITE_PLATFORMS[site] ?? []).some((p) => on.has(p))
+  const siteIsOn = (site: string, genre: string) =>
+    (CHANNEL_SITE_PLATFORMS[site] ?? []).some((p) => (onByGenre.get(genre) ?? shared).has(p))
 
   // rankChannels returns best-first, so filtering keeps that order: the most
   // promising eligible channel is visited first on each pass.
@@ -218,7 +226,7 @@ export async function harvestOnce(deadline: number): Promise<HarvestResult> {
   const qualified = ranked.filter(
     (c) => (c.added && c.links === 0) || (c.activePct !== null && c.activePct >= HARVEST_MIN_ACTIVE_PCT)
   )
-  const eligible = qualified.filter((c) => siteIsOn(c.platform))
+  const eligible = qualified.filter((c) => siteIsOn(c.platform, c.genre ?? DEFAULT_GENRE))
   const platforms = Array.from(on).sort()
 
   const empty: HarvestResult = {

@@ -42,6 +42,7 @@ import LlmModelPicker from '@/components/LlmModelPicker'
 import BlockRules from '@/components/BlockRules'
 import ScrollX from '@/components/ScrollX'
 import PlatformLimits from '@/components/PlatformLimits'
+import ServedReport from '@/components/ServedReport'
 import ActiveProducts from '@/components/ActiveProducts'
 import PriorityServe from '@/components/PriorityServe'
 import GenreMix from '@/components/GenreMix'
@@ -2300,10 +2301,11 @@ export default function AdminDashboard({
               onToggle={togglePromoTask}
             />
           </div>
-          <PlatformLimits />
+          <PlatformLimits genre={genre} />
+          <ServedReport />
           {/* The thresholds the nightly check blocks people on. Here rather than
               beside the sweep button: they apply to every check, not to one run. */}
-          <BlockRules />
+          <BlockRules genre={genre} />
           {/* Which genre gets how much of a worker's list. Above the product
               matrix because it is the coarser decision: the matrix divides the
               humanizer slice between six products, this decides how big that

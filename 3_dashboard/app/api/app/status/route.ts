@@ -51,7 +51,7 @@ export async function GET(req: NextRequest) {
   // largest window so each platform can apply its own. A platform whose own
   // Enforce switch is off comes back unlimited (limit 0), so the app shows no
   // lock for it. The master switch is NOT consulted here — it governs retirement.
-  const { limits, retirePlatforms } = await getEffectivePlatformLimits()
+  const { limits, retireTokens: retirePlatforms, retireTable } = await getEffectivePlatformLimits()
   const maxWindowMs = Math.max(HOURLY_WINDOW_MS, ...Object.values(limits).map((l) => l.windowMs || 0))
   const [times, today, info, clicked, clickCounts, videos, pending, blocked, apk, unrelated] = await Promise.all([
     getHourlyClickTimes(userId, maxWindowMs).catch(() => ({}) as Record<string, number[]>),
@@ -70,7 +70,7 @@ export async function GET(req: NextRequest) {
   // withholds — clicked, retired, admin-blocked, and this user's unrelated flags —
   // or the app shows a count it can't actually serve. Retirement applies per
   // platform; the hourly quotas below are a separate switch.
-  const retired = retiredUrlSet(videos, clickCounts, retirePlatforms)
+  const retired = retiredUrlSet(videos, clickCounts, retirePlatforms, retireTable)
   // AND THE TIKTOK LINKS OUR COMMENTS ALREADY CROWD: retired by the ratio
   // setting (getOurRatioRetirePct), whatever their click count.
   ;(await ourRatioRetiredSet(videos).catch(() => new Set<string>())).forEach((u) => retired.add(u))

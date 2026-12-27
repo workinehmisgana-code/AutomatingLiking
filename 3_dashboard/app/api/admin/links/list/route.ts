@@ -68,7 +68,8 @@ export async function GET(req: NextRequest) {
         matched.slice(offset, offset + (qy.limit ?? MAX_ROWS)),
         qy.product ?? '',
         new Set(needs),
-        built.retirePlatforms
+        built.retirePlatforms,
+        built.retireTable
       ),
       matched: matched.length,
       offset,

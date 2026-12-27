@@ -1,7 +1,7 @@
 import { list } from '@vercel/blob'
 import { cached, invalidate, TTL } from './poolCache'
 import { DEFAULT_GENRE, genreOfRow, repairRowPlatform } from './config'
-import { retireThreshold } from './config'
+import { retireThreshold, retiresHere, retireParamsFor, type RetireTable } from './config'
 
 export interface RawVideo {
   url: string
@@ -136,16 +136,18 @@ export async function fetchPoolRows(): Promise<RawVideo[]> {
 export function retiredUrlSet(
   videos: RawVideo[],
   clickCounts: Record<string, number>,
-  retirePlatforms: Set<string>
+  retirePlatforms: Set<string>,
+  /** The retirement numbers per platform and genre (getEffectivePlatformLimits().retireTable); absent = the defaults. */
+  table?: RetireTable
 ): Set<string> {
   const out = new Set<string>()
   for (const v of videos) {
     const url = v.url
     if (!url) continue
     const platform = String(v.platform ?? '')
-    if (!retirePlatforms.has(platform)) continue
+    if (!retiresHere(retirePlatforms, genreOfRow(v), platform)) continue
     const n = clickCounts[url] ?? 0
-    if (n > 0 && n >= retireThreshold(platform, Number(v.like_count ?? 0))) {
+    if (n > 0 && n >= retireThreshold(platform, Number(v.like_count ?? 0), retireParamsFor(table, genreOfRow(v), platform))) {
       out.add(url)
     }
   }

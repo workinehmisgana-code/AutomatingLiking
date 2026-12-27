@@ -11,6 +11,12 @@ import {
   clampGenreShare,
   DEFAULT_GENRE,
   isPersonal,
+  retireTokens as retireTokens_,
+  defaultRetireParams,
+  clampRetireParams,
+  minRetireFloor,
+  type RetireParams,
+  type RetireTable,
   DEFAULT_GENRE_MIX,
   isGenre,
   isTestEmail,
@@ -75,7 +81,7 @@ import {
 import { isGenericTitle } from './titleFilter'
 import { verifiableUrlSql } from './platformComments'
 import { normalizeReferralCode, referralCodeFrom, candidateCode } from './referrals'
-import { clampShare } from './clusterMix'
+import { clampShare, clampPhotoPenalty } from './clusterMix'
 import { getPoolGenreIndex, loadVideosJson } from './videos'
 import { instagramHandleFromUrl, isInstagramUrl, lookupInstagramOwners, normHandle } from './igOwner'
 
@@ -1754,8 +1760,12 @@ export function getClickCountsByUrl(): Promise<Record<string, number>> {
  */
 export const RETIRE_COUNT_FLOOR = Math.min(RETIRE_AFTER_USERS, INSTAGRAM_RETIRE_AFTER_USERS, RETIRE_MIN_TIKTOK_YT)
 
-export function getRetiringClickCounts(): Promise<Record<string, number>> {
-  return cached('retiringClickCounts', TTL.clicks, async () => {
+export async function getRetiringClickCounts(): Promise<Record<string, number>> {
+  // The lowest number of users any platform's retirement rule can retire at, so a rule edited
+  // below the old floor of 5 still sees the links it now retires.
+  const eff = await getEffectivePlatformLimits().catch(() => null)
+  const floor = Math.min(RETIRE_COUNT_FLOOR, minRetireFloor(eff?.retireTable))
+  return cached(`retiringClickCounts:${floor}`, TTL.clicks, async () => {
     await ensureClickedTable()
     const { rows } = await pool.query<{ url: string; n: number }>(
       `SELECT cl.url, COUNT(*)::int AS n
@@ -1763,7 +1773,7 @@ export function getRetiringClickCounts(): Promise<Record<string, number>> {
         WHERE cl.user_id NOT IN (SELECT id FROM "user" WHERE lower(email) = ANY($1::text[]))
         GROUP BY cl.url
        HAVING COUNT(*) >= $2`,
-      [CLICK_EXCLUDED_EMAILS, RETIRE_COUNT_FLOOR]
+      [CLICK_EXCLUDED_EMAILS, floor]
     )
     const out: Record<string, number> = {}
     for (const r of rows) out[r.url] = r.n
@@ -3772,6 +3782,21 @@ export async function getClusterDateShare(): Promise<number> {
   return clampShare(raw)
 }
 
+const CLUSTER_PHOTO_PENALTY_KEY = 'cluster_photo_rank_penalty'
+
+/** The factor photos' search ranks are multiplied by (1 = none). See lib/clusterMix. */
+export async function getPhotoRankPenalty(): Promise<number> {
+  const raw = await getAppState(CLUSTER_PHOTO_PENALTY_KEY).catch(() => null)
+  return clampPhotoPenalty(raw)
+}
+
+export async function setPhotoRankPenalty(v: unknown): Promise<number> {
+  const n = clampPhotoPenalty(v)
+  await setAppState(CLUSTER_PHOTO_PENALTY_KEY, String(n))
+  invalidate('adminLinks:')
+  return n
+}
+
 export async function setClusterDateShare(pct: number): Promise<number> {
   const v = clampShare(pct)
   await setAppState(CLUSTER_DATE_SHARE_KEY, String(v))
@@ -3871,11 +3896,61 @@ export async function getOurRatioRetirePct(): Promise<number> {
   return raw === null || raw === undefined ? OUR_RATIO_RETIRE_DEFAULT : clampOurRatioPct(raw)
 }
 
-export async function setOurRatioRetirePct(v: unknown): Promise<number> {
+export async function setOurRatioRetirePct(v: unknown, genre?: string): Promise<number> {
   const pct = clampOurRatioPct(v)
-  await setAppState('our_ratio_retire_pct', String(pct))
+  await setAppState(genre ? `our_ratio_retire_pct:${genre}` : 'our_ratio_retire_pct', String(pct))
   invalidate('ourRatioRetired:')
   return pct
+}
+
+export interface RatioRule {
+  pct: number
+  min: number
+}
+
+/**
+ * The ratio rule as each genre sees it. A genre that has saved its own percentage and/or
+ * minimum uses them (the one it has not saved follows the shared value); every other genre
+ * uses the shared rule. `own` says which of the two a genre has saved.
+ */
+export function getOurRatioRules(): Promise<{
+  shared: RatioRule
+  byGenre: Record<string, RatioRule>
+  own: Record<string, { pct: boolean; min: boolean }>
+}> {
+  return cached('ourRatioRetired:rules', TTL.scan, async () => {
+    const shared: RatioRule = { pct: await getOurRatioRetirePct().catch(() => 0), min: await getOurRatioMinComments().catch(() => 0) }
+    const byGenre: Record<string, RatioRule> = {}
+    const own: Record<string, { pct: boolean; min: boolean }> = {}
+    for (const g of GENRES) {
+      const [p, m] = await Promise.all([
+        getAppState(`our_ratio_retire_pct:${g}`).catch(() => null),
+        getAppState(`our_ratio_retire_min_comments:${g}`).catch(() => null),
+      ])
+      if (p == null && m == null) continue
+      const mn = Math.round(Number(m))
+      byGenre[g] = {
+        pct: p == null ? shared.pct : clampOurRatioPct(p),
+        min: m == null ? shared.min : Number.isFinite(mn) && mn > 0 ? mn : 0,
+      }
+      own[g] = { pct: p != null, min: m != null }
+    }
+    return { shared, byGenre, own }
+  })
+}
+
+/** The rule one genre is held to, and which parts are its own. */
+export async function getOurRatioRuleFor(genre: string): Promise<RatioRule & { own: { pct: boolean; min: boolean } }> {
+  const { shared, byGenre, own } = await getOurRatioRules()
+  return { ...(byGenre[genre] ?? shared), own: own[genre] ?? { pct: false, min: false } }
+}
+
+/** Drop a genre's own ratio rule so it follows the shared one again. */
+export async function resetOurRatioRule(genre: string): Promise<void> {
+  await pool.query('DELETE FROM app_kv WHERE key = ANY($1::text[])', [
+    [`our_ratio_retire_pct:${genre}`, `our_ratio_retire_min_comments:${genre}`],
+  ])
+  invalidate('ourRatioRetired:')
 }
 
 /**
@@ -3889,10 +3964,10 @@ export async function getOurRatioMinComments(): Promise<number> {
   return Number.isFinite(n) && n > 0 ? n : 0
 }
 
-export async function setOurRatioMinComments(v: unknown): Promise<number> {
+export async function setOurRatioMinComments(v: unknown, genre?: string): Promise<number> {
   const raw = Math.round(Number(v))
   const n = Number.isFinite(raw) ? Math.min(1_000_000, Math.max(0, raw)) : 0
-  await setAppState('our_ratio_retire_min_comments', String(n))
+  await setAppState(genre ? `our_ratio_retire_min_comments:${genre}` : 'our_ratio_retire_min_comments', String(n))
   invalidate('ourRatioRetired:')
   return n
 }
@@ -3903,16 +3978,36 @@ export async function setOurRatioMinComments(v: unknown): Promise<number> {
  * is the count TikTok reports, or the comments read when that is larger (it
  * reported none, or a stale number).
  */
-export async function getOurRatioRetiredUrls(pct: number): Promise<string[]> {
+/**
+ * COMMENTS SERVED BUT NOT YET READ BACK. A scan only sees a comment after the
+ * served-link check reads the link again (>= SERVED_LAG minutes after the click),
+ * so for a while a link looks emptier than it is. Each click that was handed one
+ * of our comments since the link's last scan (counting the scan as covering only
+ * clicks older than 10 minutes) is assumed to be up: +1 ours, +1 total. Capped at
+ * 2 hours; the next read replaces the estimate with the real numbers.
+ */
+const PENDING_SERVED_SQL = `(
+  SELECT c.url, COUNT(*)::int AS n
+    FROM clicked_link c
+    JOIN link_comment_scan x ON x.url = c.url
+   WHERE c.served_comment IS NOT NULL
+     AND c.clicked_at > now() - interval '2 hours'
+     AND c.clicked_at > x.scanned_at - interval '10 minutes'
+   GROUP BY c.url
+) p`
+
+export async function getOurRatioRetiredUrls(pct: number, minComments?: number): Promise<string[]> {
   if (!(pct > 0)) return []
-  const min = await getOurRatioMinComments().catch(() => 0)
+  const min = minComments ?? (await getOurRatioMinComments().catch(() => 0))
   return cached(`ourRatioRetired:${pct}:${min}`, TTL.scan, async () => {
     await ensureClickedTable()
     const { rows } = await pool.query<{ url: string }>(
-      `SELECT url FROM link_comment_scan
-        WHERE our_count > 0
-          AND our_count * 100.0 >= $1 * GREATEST(COALESCE(total_count, 0), read_count, our_count, 1)
-          AND our_count >= $2`,
+      `SELECT s.url FROM link_comment_scan s
+         LEFT JOIN ${PENDING_SERVED_SQL} ON p.url = s.url
+        WHERE s.our_count + COALESCE(p.n, 0) > 0
+          AND (s.our_count + COALESCE(p.n, 0)) * 100.0
+              >= $1 * (GREATEST(COALESCE(s.total_count, 0), s.read_count, s.our_count, 1) + COALESCE(p.n, 0))
+          AND s.our_count + COALESCE(p.n, 0) >= $2`,
       [pct, min]
     )
     return rows.map((r) => r.url)
@@ -3924,22 +4019,34 @@ export async function getOurRatioRetiredUrls(pct: number): Promise<string[]> {
  * the click-quota retirements. Only TikTok: the scan reads TikTok comments.
  */
 /** The URLs the ratio rule retires (any platform; null = the rule is off). */
-export async function ratioRetiredHits(): Promise<Set<string> | null> {
-  const pct = await getOurRatioRetirePct().catch(() => 0)
-  if (!(pct > 0)) return null
-  return new Set(await getOurRatioRetiredUrls(pct).catch(() => [] as string[]))
+export async function ratioRetiredHits(): Promise<{ has(url: string, genre: string): boolean } | null> {
+  const { shared, byGenre } = await getOurRatioRules()
+  // One set per distinct (percentage, minimum): a genre on the shared rule shares its set.
+  const sets = new Map<string, Set<string>>()
+  const keyOf = (r: RatioRule) => `${r.pct}:${r.min}`
+  for (const r of [shared, ...Object.values(byGenre)]) {
+    if (r.pct > 0 && !sets.has(keyOf(r))) {
+      sets.set(keyOf(r), new Set(await getOurRatioRetiredUrls(r.pct, r.min).catch(() => [] as string[])))
+    }
+  }
+  if (sets.size === 0) return null
+  return {
+    has(url: string, genre: string) {
+      const r = byGenre[genre] ?? shared
+      return r.pct > 0 && (sets.get(keyOf(r))?.has(url) ?? false)
+    },
+  }
 }
 
 export async function ourRatioRetiredSet(
-  videos: { url?: unknown; platform?: unknown }[]
+  videos: { url?: unknown; platform?: unknown; genre?: unknown }[]
 ): Promise<Set<string>> {
-  const pct = await getOurRatioRetirePct().catch(() => 0)
-  if (!(pct > 0)) return new Set()
-  const hit = new Set(await getOurRatioRetiredUrls(pct).catch(() => [] as string[]))
+  const hits = await ratioRetiredHits()
+  if (!hits) return new Set()
   const out = new Set<string>()
   for (const v of videos) {
     const url = String(v.url ?? '')
-    if (url && String(v.platform ?? '') === 'tiktok' && hit.has(url)) out.add(url)
+    if (url && String(v.platform ?? '') === 'tiktok' && hits.has(url, genreOfRow(v))) out.add(url)
   }
   return out
 }
@@ -4012,12 +4119,54 @@ export function getReviveRule(): Promise<ReviveRule> {
   })
 }
 
-export async function setReviveRule(v: unknown): Promise<ReviveRule> {
+export async function setReviveRule(v: unknown, genre?: string): Promise<ReviveRule> {
   const rule = clampReviveRule(v)
   if (rule.enabled && !isProduct(rule.product)) throw new Error(`"${rule.product}" is not a product.`)
-  await setAppState(REVIVE_KEY, JSON.stringify(rule))
+  // A genre's rule brings back links of THAT genre, so its product has to be one of its own.
+  if (genre && rule.enabled && genreOfProduct(rule.product) !== genre) {
+    throw new Error(`"${rule.product}" is not a product of this genre.`)
+  }
+  await setAppState(genre ? `${REVIVE_KEY}:${genre}` : REVIVE_KEY, JSON.stringify(rule))
   invalidate('revive:')
   return rule
+}
+
+/**
+ * The revive rule ONE genre is under. Its own where it saved one; else the shared rule when
+ * that rule's product belongs to this genre (that is how it worked before genres had their
+ * own); else off, with a product of this genre picked so the form is ready to switch on.
+ */
+export async function getReviveRuleFor(genre: string): Promise<{ rule: ReviveRule; own: boolean }> {
+  const raw = await getAppState(`${REVIVE_KEY}:${genre}`).catch(() => null)
+  if (raw) {
+    try {
+      return { rule: clampReviveRule(JSON.parse(raw)), own: true }
+    } catch {
+      /* fall through to the shared rule */
+    }
+  }
+  const shared = await getReviveRule()
+  if (genreOfProduct(shared.product) === genre) return { rule: shared, own: false }
+  return { rule: { ...DEFAULT_REVIVE_RULE, product: productsInGenre(genre)[0] ?? shared.product }, own: false }
+}
+
+/** Drop a genre's own revive rule so it follows the shared one again. */
+export async function resetReviveRule(genre: string): Promise<void> {
+  await pool.query('DELETE FROM app_kv WHERE key = $1', [`${REVIVE_KEY}:${genre}`])
+  invalidate('revive:')
+}
+
+/** Every revive rule in force: one per genre, each applying to its own product's links. */
+export function getReviveRules(): Promise<ReviveRule[]> {
+  return cached('revive:rules', TTL.blocked, async () => {
+    const out: ReviveRule[] = []
+    for (const g of GENRES) {
+      const { rule } = await getReviveRuleFor(g)
+      // A genre's rule is only meaningful when its product belongs to it.
+      if (rule.enabled && isProduct(rule.product) && genreOfProduct(rule.product) === g) out.push(rule)
+    }
+    return out
+  })
 }
 
 /**
@@ -4053,7 +4202,18 @@ export function getReviveUrls(rule: ReviveRule): Promise<Set<string>> {
 export async function reviveSet(
   videos: { url?: unknown; platform?: unknown; genre?: unknown }[]
 ): Promise<Set<string>> {
-  const rule = await getReviveRule()
+  const out = new Set<string>()
+  for (const rule of await getReviveRules()) {
+    ;(await reviveSetFor(rule, videos)).forEach((u) => out.add(u))
+  }
+  return out
+}
+
+/** The links ONE rule brings back (see reviveSet). */
+export async function reviveSetFor(
+  rule: ReviveRule,
+  videos: { url?: unknown; platform?: unknown; genre?: unknown }[]
+): Promise<Set<string>> {
   const out = new Set<string>()
   if (!rule.enabled || !isProduct(rule.product)) return out
   const hit = await getReviveUrls(rule)
@@ -4061,8 +4221,8 @@ export async function reviveSet(
   const genre = genreOfProduct(rule.product)
   // OUR COMMENTS STILL RETIRE IT: a revived link that the product's own
   // comments now crowd stays retired, so this never undoes the ratio rule.
-  const pct = await getOurRatioRetirePct().catch(() => 0)
-  const crowded = new Set(pct > 0 ? await getOurRatioRetiredUrls(pct).catch(() => [] as string[]) : [])
+  const ratio = await getOurRatioRuleFor(genre).catch(() => ({ pct: 0, min: 0 }))
+  const crowded = new Set(ratio.pct > 0 ? await getOurRatioRetiredUrls(ratio.pct, ratio.min).catch(() => [] as string[]) : [])
   const okPlatform = new Map<string, boolean>()
   for (const v of videos) {
     const url = String(v.url ?? '')
@@ -4083,11 +4243,15 @@ export async function reviveSet(
  */
 export async function applyReviveRule(url: string, products: readonly string[]): Promise<string[]> {
   const list = [...products]
-  const rule = await getReviveRule().catch(() => null)
-  if (!rule?.enabled || !list.includes(rule.product)) return list
-  const hit = await getReviveUrls(rule).catch(() => new Set<string>())
-  if (hit.has(url)) return [rule.product]
-  return rule.reserved ? list.filter((p) => p !== rule.product) : list
+  const rules = (await getReviveRules().catch(() => [] as ReviveRule[])).filter((r) => list.includes(r.product))
+  if (rules.length === 0) return list
+  const reserved = new Set<string>()
+  for (const rule of rules) {
+    const hit = await getReviveUrls(rule).catch(() => new Set<string>())
+    if (hit.has(url)) return [rule.product]
+    if (rule.reserved) reserved.add(rule.product)
+  }
+  return reserved.size ? list.filter((p) => !reserved.has(p)) : list
 }
 
 /**
@@ -4098,9 +4262,13 @@ export async function applyReviveRule(url: string, products: readonly string[]):
 export async function getServedTiktokUrls(from: Date, to: Date): Promise<string[]> {
   await ensureClickedTable()
   const { rows } = await pool.query<{ url: string }>(
-    `SELECT DISTINCT url FROM clicked_link
+    // NEWEST CLICK FIRST: the served-link check works through this list in order, so when it
+    // is behind, the links a worker has just posted on are read before the older ones. The
+    // order is fixed for a given window, so the check's cursor stays valid between ticks.
+    `SELECT url FROM clicked_link
       WHERE platform = 'tiktok' AND clicked_at >= $1 AND clicked_at < $2
-      ORDER BY url`,
+      GROUP BY url
+      ORDER BY MAX(clicked_at) DESC, url`,
     [from, to]
   )
   return rows.map((r) => r.url)
@@ -4950,6 +5118,75 @@ export async function getBlockRules(): Promise<BlockRules> {
     genreMinPct: clampRule(kv.get('block_genre_pct'), 'genreMinPct'),
     genreSample: clampRule(kv.get('block_genre_sample'), 'genreSample'),
   }
+}
+
+/**
+ * The part of the rules a GENRE can have its own value for: whether its links are judged at
+ * all, and the genre rule's two numbers (rules 1 and 2 are about the whole account, so they
+ * stay shared). Stored as `<key>:<genre>` next to the shared key; no row = follows the shared.
+ */
+export const GENRE_RULE_KEYS = ['on', 'genreMinPct', 'genreSample'] as const
+export type GenreRuleKey = (typeof GENRE_RULE_KEYS)[number]
+const GENRE_RULE_COLUMN: Record<GenreRuleKey, string> = {
+  on: 'block_on',
+  genreMinPct: 'block_genre_pct',
+  genreSample: 'block_genre_sample',
+}
+
+/** Every genre's OWN rule values (only the keys it has set), genre -> partial rules. */
+export async function getGenreBlockOverrides(): Promise<Record<string, Partial<Pick<BlockRules, GenreRuleKey>>>> {
+  await ensureClickedTable()
+  const { rows } = await pool
+    .query<{ key: string; value: string }>(
+      `SELECT key, value FROM app_kv WHERE key LIKE 'block\\_%:%'`
+    )
+    .catch(() => ({ rows: [] as { key: string; value: string }[] }))
+  const out: Record<string, Partial<Pick<BlockRules, GenreRuleKey>>> = {}
+  for (const r of rows) {
+    const [col, genre] = r.key.split(':')
+    const k = GENRE_RULE_KEYS.find((x) => GENRE_RULE_COLUMN[x] === col)
+    if (!k || !genre) continue
+    const o = (out[genre] ??= {})
+    if (k === 'on') o.on = r.value !== '0'
+    else o[k] = clampRule(r.value, k)
+  }
+  return out
+}
+
+/** The rules as ONE genre sees them: its own values where it has them, the shared ones elsewhere. */
+export async function getBlockRulesForGenre(genre: string): Promise<{ rules: BlockRules; own: GenreRuleKey[] }> {
+  const [shared, over] = await Promise.all([getBlockRules(), getGenreBlockOverrides()])
+  const mine = over[genre] ?? {}
+  return {
+    rules: { ...shared, ...mine },
+    own: GENRE_RULE_KEYS.filter((k) => mine[k] !== undefined),
+  }
+}
+
+/** Drop a genre's own rule values so it follows the shared ones again. */
+export async function resetGenreBlockRules(genre: string): Promise<void> {
+  await ensureClickedTable()
+  await pool.query('DELETE FROM app_kv WHERE key = ANY($1::text[])', [
+    GENRE_RULE_KEYS.map((k) => `${GENRE_RULE_COLUMN[k]}:${genre}`),
+  ])
+}
+
+/** Save a GENRE's own rule values (only the keys given), clamped; returns that genre's rules. */
+export async function saveGenreBlockRules(genre: string, v: Partial<BlockRules>): Promise<{ rules: BlockRules; own: GenreRuleKey[] }> {
+  await ensureClickedTable()
+  const pairs: [string, string][] = []
+  if (typeof v.on === 'boolean') pairs.push([`block_on:${genre}`, v.on ? '1' : '0'])
+  if (v.genreMinPct !== undefined) pairs.push([`block_genre_pct:${genre}`, String(clampRule(v.genreMinPct, 'genreMinPct'))])
+  if (v.genreSample !== undefined) pairs.push([`block_genre_sample:${genre}`, String(clampRule(v.genreSample, 'genreSample'))])
+  if (pairs.length) {
+    await pool.query(
+      `INSERT INTO app_kv (key, value, updated_at)
+       SELECT k, v, now() FROM unnest($1::text[], $2::text[]) AS x(k, v)
+       ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()`,
+      [pairs.map((x) => x[0]), pairs.map((x) => x[1])]
+    )
+  }
+  return getBlockRulesForGenre(genre)
 }
 
 /** Save the rules, clamped, and return what was actually stored. */
@@ -6082,14 +6319,20 @@ export async function getHourlyClickTimes(
 export async function countRecentClicks(
   userId: string,
   platform: string,
-  windowMs = 60 * 60 * 1000
+  windowMs = 60 * 60 * 1000,
+  /** Only this genre's clicks, for a genre that has a quota of its own. */
+  genre?: string
 ): Promise<number> {
   await ensureClickedTable()
   const secs = Math.max(1, Math.round(windowMs / 1000))
+  // A click is a genre's by the product served on it; one with no product is a
+  // default-genre click, as everywhere else.
+  const products = genre ? productsInGenre(genre) : null
   const { rows } = await pool.query<{ n: number }>(
     `SELECT COUNT(*)::int AS n FROM clicked_link
-     WHERE user_id = $1 AND platform = $2 AND clicked_at >= now() - ($3::int * interval '1 second')`,
-    [userId, platform, secs]
+     WHERE user_id = $1 AND platform = $2 AND clicked_at >= now() - ($3::int * interval '1 second')` +
+      (products ? ` AND (product = ANY($4::text[])${genre === DEFAULT_GENRE ? ' OR product IS NULL' : ''})` : ''),
+    products ? [userId, platform, secs, products] : [userId, platform, secs]
   )
   return rows[0]?.n ?? 0
 }
@@ -6188,6 +6431,25 @@ function ensurePlatformLimitTable(): Promise<void> {
         ALTER TABLE platform_limit ADD COLUMN IF NOT EXISTS enabled BOOLEAN NOT NULL DEFAULT true;
         ALTER TABLE platform_limit ADD COLUMN IF NOT EXISTS retire_enabled BOOLEAN NOT NULL DEFAULT true;
         ALTER TABLE platform_limit ADD COLUMN IF NOT EXISTS harvest_enabled BOOLEAN NOT NULL DEFAULT true;
+        -- A genre's OWN rule for a platform. No row = the genre follows platform_limit,
+        -- so nothing changes for a genre until the admin edits it with the genre switch on.
+        CREATE TABLE IF NOT EXISTS platform_limit_genre (
+          genre           TEXT    NOT NULL,
+          platform        TEXT    NOT NULL,
+          hourly_limit    INT     NOT NULL,
+          window_ms       BIGINT  NOT NULL,
+          enabled         BOOLEAN NOT NULL,
+          retire_enabled  BOOLEAN NOT NULL,
+          harvest_enabled BOOLEAN NOT NULL,
+          updated_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
+          PRIMARY KEY (genre, platform)
+        );
+        -- Retirement numbers (NULL = the built-in default for that platform): likes / divisor = users
+        -- needed (divisor 0 = a flat number), never fewer than retire_min.
+        ALTER TABLE platform_limit ADD COLUMN IF NOT EXISTS retire_divisor INT;
+        ALTER TABLE platform_limit ADD COLUMN IF NOT EXISTS retire_min INT;
+        ALTER TABLE platform_limit_genre ADD COLUMN IF NOT EXISTS retire_divisor INT;
+        ALTER TABLE platform_limit_genre ADD COLUMN IF NOT EXISTS retire_min INT;
       `)
       .then(() => undefined)
       .catch((e) => {
@@ -6199,7 +6461,7 @@ function ensurePlatformLimitTable(): Promise<void> {
 }
 
 // Every platform's quota rule, filling defaults for platforms with no saved row.
-export async function getPlatformLimits(): Promise<Record<string, PlatformLimit>> {
+export async function getPlatformLimits(genre?: string): Promise<Record<string, PlatformLimit>> {
   await ensurePlatformLimitTable()
   const { rows } = await pool.query<{
     platform: string
@@ -6208,8 +6470,10 @@ export async function getPlatformLimits(): Promise<Record<string, PlatformLimit>
     enabled: boolean
     retire_enabled: boolean
     harvest_enabled: boolean
+    retire_divisor: number | null
+    retire_min: number | null
   }>(
-    `SELECT platform, hourly_limit, window_ms, enabled, retire_enabled, harvest_enabled
+    `SELECT platform, hourly_limit, window_ms, enabled, retire_enabled, harvest_enabled, retire_divisor, retire_min
        FROM platform_limit`
   )
   const saved = new Map(
@@ -6221,17 +6485,70 @@ export async function getPlatformLimits(): Promise<Record<string, PlatformLimit>
         enabled: r.enabled !== false,
         retireEnabled: r.retire_enabled !== false,
         harvestEnabled: r.harvest_enabled !== false,
+        retireDivisor: r.retire_divisor ?? defaultRetireParams(r.platform).divisor,
+        retireMin: r.retire_min ?? defaultRetireParams(r.platform).floor,
       },
     ])
   )
   const out: Record<string, PlatformLimit> = {}
-  for (const p of CLICK_PLATFORMS) out[p] = saved.get(p) ?? { ...DEFAULT_PLATFORM_LIMIT }
+  for (const p of CLICK_PLATFORMS) {
+    const d = defaultRetireParams(p)
+    out[p] = saved.get(p) ?? { ...DEFAULT_PLATFORM_LIMIT, retireDivisor: d.divisor, retireMin: d.floor }
+  }
+  // FOR A GENRE: its own row where it has one, the shared rule where it does not.
+  if (genre) {
+    const own = (await getGenreLimitOverrides())[genre] ?? {}
+    for (const p of CLICK_PLATFORMS) out[p] = own[p] ? { ...own[p], custom: true } : { ...out[p], custom: false }
+  }
   return out
 }
 
-// One platform's rule (server-side click cap).
-export async function getPlatformLimit(platform: string): Promise<PlatformLimit> {
-  const all = await getPlatformLimits()
+/** Every genre's own platform rules: genre -> platform -> rule. Only rows the admin saved. */
+export async function getGenreLimitOverrides(): Promise<Record<string, Record<string, PlatformLimit>>> {
+  await ensurePlatformLimitTable()
+  const { rows } = await pool.query<{
+    genre: string
+    platform: string
+    hourly_limit: number
+    window_ms: string
+    enabled: boolean
+    retire_enabled: boolean
+    harvest_enabled: boolean
+    retire_divisor: number | null
+    retire_min: number | null
+  }>(
+    `SELECT genre, platform, hourly_limit, window_ms, enabled, retire_enabled, harvest_enabled, retire_divisor, retire_min
+       FROM platform_limit_genre`
+  )
+  const out: Record<string, Record<string, PlatformLimit>> = {}
+  for (const r of rows) {
+    ;(out[r.genre] ??= {})[r.platform] = {
+      limit: r.hourly_limit,
+      windowMs: Number(r.window_ms),
+      enabled: r.enabled !== false,
+      retireEnabled: r.retire_enabled !== false,
+      harvestEnabled: r.harvest_enabled !== false,
+      retireDivisor: r.retire_divisor ?? defaultRetireParams(r.platform).divisor,
+      retireMin: r.retire_min ?? defaultRetireParams(r.platform).floor,
+    }
+  }
+  return out
+}
+
+/** Drop a genre's own rules (one platform, or all of them) so it follows the shared ones again. */
+export async function resetGenreLimits(genre: string, platform?: string): Promise<void> {
+  await ensurePlatformLimitTable()
+  invalidate('platformLimits')
+  if (platform) {
+    await pool.query('DELETE FROM platform_limit_genre WHERE genre = $1 AND platform = $2', [genre, platform])
+  } else {
+    await pool.query('DELETE FROM platform_limit_genre WHERE genre = $1', [genre])
+  }
+}
+
+// One platform's rule (server-side click cap), for a genre when one is given.
+export async function getPlatformLimit(platform: string, genre?: string): Promise<PlatformLimit> {
+  const all = await getPlatformLimits(genre)
   return all[platform] ?? { ...DEFAULT_PLATFORM_LIMIT }
 }
 
@@ -6740,6 +7057,15 @@ export interface EffectiveLimits {
   enforced: Set<string>
   /** Platforms whose links retire right now. */
   retirePlatforms: Set<string>
+  /** retirePlatforms plus each genre's own rule, as one set — read it with retiresHere (lib/config). */
+  retireTokens: Set<string>
+  /** Each platform's retirement numbers (likes / divisor, min users), shared and per genre. */
+  retireTable: RetireTable
+  /**
+   * The same three, for each genre that has rules of its own (a genre not listed
+   * follows the three above). Read a link's genre, then use its entry if there is one.
+   */
+  byGenre: Record<string, { limits: Record<string, PlatformLimit>; enforced: Set<string>; retirePlatforms: Set<string> }>
 }
 
 export function getEffectivePlatformLimits(): Promise<EffectiveLimits> {
@@ -6760,16 +7086,42 @@ async function getEffectivePlatformLimitsUncached(): Promise<EffectiveLimits> {
     // Hourly not enforced → advertise it as unlimited so nothing downstream locks.
     limits[p] = { ...rule, limit: hourlyOn ? rule.limit : 0 }
   }
-  return { limits, enforced, retirePlatforms }
+  const byGenre: EffectiveLimits['byGenre'] = {}
+  const overrides = await getGenreLimitOverrides().catch(() => ({}) as Record<string, Record<string, PlatformLimit>>)
+  for (const [g, own] of Object.entries(overrides)) {
+    const gl: Record<string, PlatformLimit> = {}
+    const ge = new Set<string>()
+    const gr = new Set<string>()
+    for (const p of Object.keys(raw)) {
+      const rule = own[p] ?? raw[p]
+      if (rule.enabled !== false) ge.add(p)
+      if (rule.retireEnabled !== false) gr.add(p)
+      gl[p] = { ...rule, limit: rule.enabled !== false ? rule.limit : 0 }
+    }
+    byGenre[g] = { limits: gl, enforced: ge, retirePlatforms: gr }
+  }
+  const retireTokens = retireTokens_(retirePlatforms, Object.fromEntries(Object.entries(byGenre).map(([g, e]) => [g, e.retirePlatforms])))
+  const pick = (r: PlatformLimit, p: string): RetireParams => ({
+    divisor: r.retireDivisor ?? defaultRetireParams(p).divisor,
+    floor: r.retireMin ?? defaultRetireParams(p).floor,
+  })
+  const retireTable: RetireTable = { shared: {}, byGenre: {} }
+  for (const p of Object.keys(raw)) retireTable.shared[p] = pick(raw[p], p)
+  for (const [g, own] of Object.entries(overrides)) {
+    retireTable.byGenre[g] = {}
+    for (const p of Object.keys(raw)) retireTable.byGenre[g][p] = pick(own[p] ?? raw[p], p)
+  }
+  return { limits, enforced, retirePlatforms, retireTokens, retireTable, byGenre }
 }
 
 // One platform's effective HOURLY rule, plus whether it's actually enforced.
 // Used by the click endpoints before recording a click. Deliberately does NOT
 // consult the master switch — that one only governs retirement.
 export async function getEffectivePlatformLimit(
-  platform: string
+  platform: string,
+  genre?: string
 ): Promise<PlatformLimit & { enforced: boolean }> {
-  const rule = await getPlatformLimit(platform)
+  const rule = await getPlatformLimit(platform, genre)
   const enforced = rule.enabled !== false
   return { ...rule, limit: enforced ? rule.limit : 0, enforced }
 }
@@ -6777,13 +7129,23 @@ export async function getEffectivePlatformLimit(
 
 // Save one platform's quota + wait window. Its two switches are left untouched
 // (use setPlatformEnabled / setPlatformRetireEnabled for those).
-export async function setPlatformLimit(platform: string, limit: number, windowMs: number): Promise<void> {
+export async function setPlatformLimit(platform: string, limit: number, windowMs: number, genre?: string): Promise<void> {
   // The table behind these cached reads is about to change; the next
   // reader rebuilds rather than being served last minute's answer.
   invalidate('platformLimits')
   await ensurePlatformLimitTable()
   const lim = Math.trunc(Number(limit))
   const win = Math.max(1000, Math.trunc(Number(windowMs)))
+  if (genre) {
+    // The genre's own rule: starts from what it uses now, then changes these two.
+    const cur = await getPlatformLimit(platform, genre)
+    await saveGenreRule(genre, platform, {
+      ...cur,
+      limit: Number.isFinite(lim) ? lim : DEFAULT_PLATFORM_LIMIT.limit,
+      windowMs: win,
+    })
+    return
+  }
   await pool.query(
     `INSERT INTO platform_limit
        (platform, hourly_limit, window_ms, enabled, retire_enabled, harvest_enabled, updated_at)
@@ -6806,12 +7168,77 @@ export async function setPlatformLimit(platform: string, limit: number, windowMs
 // Flip ONE of a platform's two switches, independently of the others and of the
 // other switch. Inserts the platform's default rule first if it has never been
 // saved, so a flag can be flipped before any limit is chosen.
+async function saveGenreRule(genre: string, platform: string, r: PlatformLimit): Promise<void> {
+  await pool.query(
+    `INSERT INTO platform_limit_genre
+       (genre, platform, hourly_limit, window_ms, enabled, retire_enabled, harvest_enabled, retire_divisor, retire_min, updated_at)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, now())
+     ON CONFLICT (genre, platform) DO UPDATE SET
+       hourly_limit = EXCLUDED.hourly_limit, window_ms = EXCLUDED.window_ms,
+       enabled = EXCLUDED.enabled, retire_enabled = EXCLUDED.retire_enabled,
+       harvest_enabled = EXCLUDED.harvest_enabled,
+       retire_divisor = EXCLUDED.retire_divisor, retire_min = EXCLUDED.retire_min, updated_at = now()`,
+    [genre, platform, r.limit, r.windowMs, r.enabled, r.retireEnabled, r.harvestEnabled, r.retireDivisor ?? null, r.retireMin ?? null]
+  )
+}
+
+/**
+ * Save a platform's retirement numbers (likes / divisor = users needed, never fewer than min).
+ * For a genre: that genre's own; otherwise the shared ones every genre follows.
+ */
+export async function setPlatformRetireParams(
+  platform: string,
+  divisor: unknown,
+  min: unknown,
+  genre?: string
+): Promise<RetireParams> {
+  await ensurePlatformLimitTable()
+  invalidate('platformLimits')
+  invalidate('retiringClickCounts')
+  const p = clampRetireParams(divisor, min, defaultRetireParams(platform))
+  if (genre) {
+    const cur = await getPlatformLimit(platform, genre)
+    await saveGenreRule(genre, platform, { ...cur, retireDivisor: p.divisor, retireMin: p.floor })
+    return p
+  }
+  await pool.query(
+    `INSERT INTO platform_limit
+       (platform, hourly_limit, window_ms, enabled, retire_enabled, harvest_enabled, retire_divisor, retire_min, updated_at)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, now())
+     ON CONFLICT (platform) DO UPDATE SET
+       retire_divisor = EXCLUDED.retire_divisor, retire_min = EXCLUDED.retire_min, updated_at = now()`,
+    [
+      platform,
+      DEFAULT_PLATFORM_LIMIT.limit,
+      DEFAULT_PLATFORM_LIMIT.windowMs,
+      DEFAULT_PLATFORM_LIMIT.enabled,
+      DEFAULT_PLATFORM_LIMIT.retireEnabled,
+      DEFAULT_PLATFORM_LIMIT.harvestEnabled,
+      p.divisor,
+      p.floor,
+    ]
+  )
+  return p
+}
+
 async function setPlatformFlag(
   platform: string,
   column: 'enabled' | 'retire_enabled' | 'harvest_enabled',
-  value: boolean
+  value: boolean,
+  genre?: string
 ): Promise<void> {
   await ensurePlatformLimitTable()
+  invalidate('platformLimits')
+  if (genre) {
+    const cur = await getPlatformLimit(platform, genre)
+    await saveGenreRule(genre, platform, {
+      ...cur,
+      enabled: column === 'enabled' ? value : cur.enabled,
+      retireEnabled: column === 'retire_enabled' ? value : cur.retireEnabled,
+      harvestEnabled: column === 'harvest_enabled' ? value : cur.harvestEnabled,
+    })
+    return
+  }
   // `column` is a literal from the union above, never caller input.
   await pool.query(
     `INSERT INTO platform_limit
@@ -6832,21 +7259,22 @@ async function setPlatformFlag(
 }
 
 /** Turn one platform's HOURLY quota on/off. */
-export async function setPlatformEnabled(platform: string, enabled: boolean): Promise<void> {
-  await setPlatformFlag(platform, 'enabled', enabled)
+export async function setPlatformEnabled(platform: string, enabled: boolean, genre?: string): Promise<void> {
+  await setPlatformFlag(platform, 'enabled', enabled, genre)
 }
 
 /** Turn one platform's LINK RETIREMENT on/off (still gated by the master switch). */
-export async function setPlatformRetireEnabled(platform: string, enabled: boolean): Promise<void> {
-  await setPlatformFlag(platform, 'retire_enabled', enabled)
+export async function setPlatformRetireEnabled(platform: string, enabled: boolean, genre?: string): Promise<void> {
+  await setPlatformFlag(platform, 'retire_enabled', enabled, genre)
 }
 
 /** Turn one platform's AUTOMATIC CHANNEL EXTRACTION on/off. */
 export async function setPlatformHarvestEnabled(
   platform: string,
-  enabled: boolean
+  enabled: boolean,
+  genre?: string
 ): Promise<void> {
-  await setPlatformFlag(platform, 'harvest_enabled', enabled)
+  await setPlatformFlag(platform, 'harvest_enabled', enabled, genre)
 }
 
 /**
@@ -6855,8 +7283,8 @@ export async function setPlatformHarvestEnabled(
  * Read on every harvest slice rather than cached: the switch has to take effect
  * on the next tick, not the next deploy.
  */
-export async function getHarvestPlatforms(): Promise<Set<string>> {
-  const all = await getPlatformLimits().catch(() => ({}) as Record<string, PlatformLimit>)
+export async function getHarvestPlatforms(genre?: string): Promise<Set<string>> {
+  const all = await getPlatformLimits(genre).catch(() => ({}) as Record<string, PlatformLimit>)
   const out = new Set<string>()
   for (const [p, rule] of Object.entries(all)) if (rule.harvestEnabled !== false) out.add(p)
   return out
@@ -12627,17 +13055,33 @@ export async function getChannelBiosForHandles(handles: string[]): Promise<Recor
 }
 
 /** Which of these URLs the ratio rule retires (empty when the rule is off). */
-export async function getRatioRetiredAmong(urls: string[]): Promise<Set<string>> {
-  const pct = await getOurRatioRetirePct().catch(() => 0)
-  if (!(pct > 0) || urls.length === 0) return new Set()
-  const min = await getOurRatioMinComments().catch(() => 0)
+export async function getRatioRetiredAmong(links: { url: string; genre: string }[]): Promise<Set<string>> {
+  if (links.length === 0) return new Set()
+  const { shared, byGenre } = await getOurRatioRules()
+  // Each link is held to ITS genre's rule: group by rule, one query per distinct rule.
+  const groups = new Map<string, { rule: RatioRule; urls: string[] }>()
+  for (const l of links) {
+    const rule = byGenre[l.genre] ?? shared
+    if (!(rule.pct > 0)) continue
+    const k = `${rule.pct}:${rule.min}`
+    const g = groups.get(k) ?? { rule, urls: [] }
+    g.urls.push(l.url)
+    groups.set(k, g)
+  }
+  const out = new Set<string>()
+  if (groups.size === 0) return out
   await ensureClickedTable()
-  const { rows } = await pool.query<{ url: string }>(
-    `SELECT url FROM link_comment_scan
-      WHERE url = ANY($3::text[]) AND our_count > 0
-        AND our_count * 100.0 >= $1 * GREATEST(COALESCE(total_count, 0), read_count, our_count, 1)
-        AND our_count >= $2`,
-    [pct, min, urls]
-  )
-  return new Set(rows.map((r) => r.url))
+  for (const { rule, urls } of Array.from(groups.values())) {
+    const { rows } = await pool.query<{ url: string }>(
+      `SELECT s.url FROM link_comment_scan s
+         LEFT JOIN ${PENDING_SERVED_SQL} ON p.url = s.url
+        WHERE s.url = ANY($3::text[]) AND s.our_count + COALESCE(p.n, 0) > 0
+          AND (s.our_count + COALESCE(p.n, 0)) * 100.0
+              >= $1 * (GREATEST(COALESCE(s.total_count, 0), s.read_count, s.our_count, 1) + COALESCE(p.n, 0))
+          AND s.our_count + COALESCE(p.n, 0) >= $2`,
+      [rule.pct, rule.min, urls]
+    )
+    for (const r of rows) out.add(r.url)
+  }
+  return out
 }

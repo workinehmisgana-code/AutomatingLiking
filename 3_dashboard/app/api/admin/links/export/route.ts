@@ -2,7 +2,7 @@ import { NextRequest, NextResponse } from 'next/server'
 import { headers } from 'next/headers'
 import { auth } from '@/lib/auth'
 import { getAdminGenreScope } from '@/lib/adminGenre'
-import { isAdminEmail, genreOfRow, genreInScope, RANK_CLUSTER_COUNT, DATE_CLUSTER_COUNT, retireThreshold } from '@/lib/config'
+import { isAdminEmail, retiresHere, retireParamsFor, genreOfRow, genreInScope, RANK_CLUSTER_COUNT, DATE_CLUSTER_COUNT, retireThreshold } from '@/lib/config'
 import { loadVideosJson } from '@/lib/videos'
 import { getClickCountsByProductAndUrl, getBlockedPoolUrls, getEffectivePlatformLimits } from '@/lib/db'
 import { parsePostedDate } from '@/lib/cluster'
@@ -174,7 +174,7 @@ export async function GET(req: NextRequest) {
     loadVideosJson().then((v) => v as unknown as Row[]),
     getClickCountsByProductAndUrl().catch(() => ({}) as Record<string, Record<string, number>>),
     getBlockedPoolUrls().catch(() => [] as string[]),
-    getEffectivePlatformLimits().catch(() => ({ retirePlatforms: new Set<string>() })),
+    getEffectivePlatformLimits().catch(() => ({ retireTokens: new Set<string>(), retireTable: undefined })),
   ])
   const blockedSet = new Set(blockedUrls)
   const productKeys = Object.keys(clicksByProduct)
@@ -202,7 +202,7 @@ export async function GET(req: NextRequest) {
     .filter((v) => String(v.url ?? '').startsWith('http') && !blockedSet.has(String(v.url)))
     .map((v) => {
       const clicked_by = clicksOf(String(v.url))
-      const retire_at = retireThreshold(String(v.platform ?? ''), Number(v.like_count ?? 0))
+      const retire_at = retireThreshold(String(v.platform ?? ''), Number(v.like_count ?? 0), retireParamsFor(effective.retireTable, genreOfRow(v as { genre?: unknown }), String(v.platform ?? '')))
       return { ...v, clicked_by, retire_at }
     })
   if (genre) {
@@ -221,7 +221,7 @@ export async function GET(req: NextRequest) {
   // other platform never counts as retired → a "retired only" export is empty
   // when retirement is off everywhere.
   const rowIsRetired = (v: Row) =>
-    effective.retirePlatforms.has(String(v.platform ?? '')) &&
+    retiresHere(effective.retireTokens, genreOfRow(v as { genre?: unknown }), String(v.platform ?? '')) &&
     Number(v.clicked_by) >= Number(v.retire_at)
   const rows: Row[] = httpAll.filter(
     (v) =>

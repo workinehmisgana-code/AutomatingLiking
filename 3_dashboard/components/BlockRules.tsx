@@ -1,6 +1,7 @@
 'use client'
 
 import { useEffect, useState } from 'react'
+import { genreLabel } from '@/lib/config'
 
 /**
  * The thresholds the automatic check blocks people on.
@@ -34,7 +35,11 @@ interface Bounds {
   genreSample: Bound
 }
 
-export default function BlockRules() {
+export default function BlockRules({ genre = '' }: { genre?: string } = {}) {
+  // With the master genre switch on a genre, this edits THAT genre's own values — whether its
+  // links are judged at all, and the genre rule's two numbers (rule 3). Rules 1 and 2 judge the
+  // whole account and stay shared. On All it edits the shared values every genre follows.
+  const [own, setOwn] = useState<string[]>([])
   const [rules, setRules] = useState<Rules | null>(null)
   const [bounds, setBounds] = useState<Bounds | null>(null)
   const [draft, setDraft] = useState({
@@ -46,10 +51,12 @@ export default function BlockRules() {
 
   useEffect(() => {
     let live = true
-    fetch('/api/admin/block-rules')
+    setRules(null)
+    fetch('/api/admin/block-rules' + (genre ? `?genre=${encodeURIComponent(genre)}` : ''))
       .then((r) => r.json())
       .then((d) => {
         if (!live || d?.error) return
+        setOwn(d.own ?? [])
         setRules(d.rules)
         setBounds(d.bounds)
         setDraft({
@@ -64,9 +71,9 @@ export default function BlockRules() {
     return () => {
       live = false
     }
-  }, [])
+  }, [genre])
 
-  async function save(patch: Partial<Rules>) {
+  async function save(patch: Partial<Rules> & { reset?: boolean }) {
     setBusy(true)
     setErr('')
     setNote('')
@@ -74,7 +81,7 @@ export default function BlockRules() {
       const res = await fetch('/api/admin/block-rules', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(patch),
+        body: JSON.stringify(genre ? { ...patch, genre } : patch),
       })
       const d = await res.json().catch(() => ({}))
       if (!res.ok || d?.error) {
@@ -82,6 +89,7 @@ export default function BlockRules() {
         return
       }
       setRules(d.rules)
+      setOwn(d.own ?? [])
       // Show what STUCK, not what was typed: 500 becomes 300 and the box has to
       // say so, or the next person believes the rule is running on 500.
       setDraft({
@@ -102,16 +110,19 @@ export default function BlockRules() {
 
   const num = (k: keyof typeof draft) => Number(draft[k])
   const changed =
-    num('sample') !== rules.sample ||
+    (!genre && (num('sample') !== rules.sample ||
     num('ratioSample') !== rules.ratioSample ||
-    num('ratioMinPct') !== rules.ratioMinPct ||
+    num('ratioMinPct') !== rules.ratioMinPct)) ||
     num('genreMinPct') !== rules.genreMinPct ||
     num('genreSample') !== rules.genreSample
 
   return (
     <div className="rounded-xl border border-zinc-800 bg-zinc-900/40 p-3">
       <div className="flex flex-wrap items-center gap-2">
-        <div className="text-sm font-semibold text-white">🤖 Auto-block rules</div>
+        <div className="text-sm font-semibold text-white">
+          🤖 Auto-block rules
+          {genre && <span className="text-emerald-400/90 font-normal"> · {genreLabel(genre)}</span>}
+        </div>
         <span
           className={`text-[11px] rounded px-1.5 py-0.5 border ${
             rules.on
@@ -119,9 +130,25 @@ export default function BlockRules() {
               : 'text-zinc-400 bg-zinc-800 border-zinc-700'
           }`}
         >
-          {rules.on ? 'on' : 'off — nothing blocks anybody'}
+          {genre
+            ? rules.on
+              ? `${genreLabel(genre)} judged${own.includes('on') ? ' (own switch)' : ' (shared switch)'}`
+              : `${genreLabel(genre)} not judged — never paused for it`
+            : rules.on
+              ? 'on'
+              : 'off — nothing blocks anybody'}
         </span>
         <span className="ml-auto" />
+        {genre && own.length > 0 && (
+          <button
+            type="button"
+            onClick={() => void save({ reset: true })}
+            disabled={busy}
+            className="text-[11px] text-zinc-400 underline hover:text-zinc-200 disabled:opacity-50"
+          >
+            Use the shared values
+          </button>
+        )}
         <button
           type="button"
           onClick={() => void save({ on: !rules.on })}
@@ -148,6 +175,13 @@ export default function BlockRules() {
         user&apos;s row, and unblocking re-arms the check.
       </p>
 
+      {genre && (
+        <p className="text-[11px] text-emerald-300/80 mt-2">
+          Rules 1 and 2 judge the whole account, so they are shared by every genre and are edited under
+          &ldquo;All&rdquo;. Rule 3 below is {genreLabel(genre)}&apos;s own: its two numbers and its on/off
+          switch. A value you have not changed follows the shared one.
+        </p>
+      )}
       <div className="mt-3 space-y-2.5">
         {/* RULE ONE. */}
         <label className="flex flex-wrap items-baseline gap-x-2 gap-y-1 text-xs text-zinc-300">
@@ -161,7 +195,7 @@ export default function BlockRules() {
             step={5}
             value={draft.sample}
             onChange={(e) => setDraft({ ...draft, sample: e.target.value })}
-            disabled={busy || !rules.on}
+            disabled={busy || !rules.on || Boolean(genre)}
             className="w-16 bg-zinc-950 border border-zinc-700 rounded px-1.5 py-0.5 text-center text-zinc-100 tabular-nums disabled:opacity-50"
           />
           <span>judged links</span>
@@ -181,7 +215,7 @@ export default function BlockRules() {
             max={bounds.ratioMinPct.max}
             value={draft.ratioMinPct}
             onChange={(e) => setDraft({ ...draft, ratioMinPct: e.target.value })}
-            disabled={busy || !rules.on}
+            disabled={busy || !rules.on || Boolean(genre)}
             className="w-14 bg-zinc-950 border border-zinc-700 rounded px-1.5 py-0.5 text-center text-zinc-100 tabular-nums disabled:opacity-50"
           />
           <span>% of their last</span>
@@ -193,7 +227,7 @@ export default function BlockRules() {
             step={10}
             value={draft.ratioSample}
             onChange={(e) => setDraft({ ...draft, ratioSample: e.target.value })}
-            disabled={busy || !rules.on}
+            disabled={busy || !rules.on || Boolean(genre)}
             className="w-16 bg-zinc-950 border border-zinc-700 rounded px-1.5 py-0.5 text-center text-zinc-100 tabular-nums disabled:opacity-50"
           />
           <span>judged links carry a comment</span>

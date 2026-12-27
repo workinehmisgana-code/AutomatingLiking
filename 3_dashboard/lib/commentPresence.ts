@@ -21,6 +21,7 @@ import {
 } from './config'
 import {
   getBlockRules,
+  getGenreBlockOverrides,
   getClickedOnDay,
   getJudgedLinks,
   saveJudgedLinks,
@@ -640,7 +641,12 @@ export function verdictFigures(v: BlockVerdict): { judged: number; pct: number |
 }
 
 /** This worker's recent rate in each genre, from the ledger (no TikTok reads). */
-async function genreRates(userId: string, rules: BlockRules): Promise<GenreRate[]> {
+async function genreRates(
+  userId: string,
+  shared: BlockRules,
+  /** Genres with rule values of their own (db.getGenreBlockOverrides). */
+  own: Record<string, Partial<BlockRules>> = {}
+): Promise<GenreRate[]> {
   // Custom genres' products have to be known before genreOfProduct can place them.
   await ensureGenreRegistry().catch(() => {})
   const rows = await getRecentJudgedByProduct(userId, RATIO_POOL).catch(() => [])
@@ -652,7 +658,9 @@ async function genreRates(userId: string, rules: BlockRules): Promise<GenreRate[
     e.found += r.found
     by.set(g, e)
   }
-  return Array.from(by.entries()).map(([genre, e]) => {
+  return Array.from(by.entries()).filter(([genre]) => own[genre]?.on !== false).map(([genre, e]) => {
+    // This genre's own numbers where it has them, the shared ones where it does not.
+    const rules = { ...shared, ...(own[genre] ?? {}) }
     const pct = e.judged > 0 ? Math.round((100 * e.found) / e.judged) : 0
     const scored = e.judged >= rules.genreSample
     return { genre, judged: e.judged, found: e.found, pct, scored, below: scored && pct < rules.genreMinPct }
@@ -767,7 +775,8 @@ export async function noCommentVerdict(
   // given slides links, and keep the rest. Only when EVERY genre with enough
   // judged links is under the threshold does the rule block — and then neither
   // of the older rules is needed to say so.
-  const rates = await genreRates(userId, rules).catch(() => [] as GenreRate[])
+  const ownRules = await getGenreBlockOverrides().catch(() => ({}))
+  const rates = await genreRates(userId, rules, ownRules).catch(() => [] as GenreRate[])
   const scored = rates.filter((r) => r.scored)
   const anyPassing = scored.some((r) => !r.below)
   const genres: GenreVerdict = { rates, paused: [], lifted: [], anyPassing }

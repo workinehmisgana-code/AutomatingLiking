@@ -37,6 +37,7 @@ import {
   getTiktokVerification,
   getVerifyVideoUrl,
   getClusterDateShare,
+  getPhotoRankPenalty,
   getConfirmedBrokenUrls,
   getServeOnlyClean,
   getUrlsWithProductComments,
@@ -199,7 +200,7 @@ export default async function Home() {
   // Per-platform link quota + wait window (admin-configurable). A platform is
   // enforced only when the master switch AND that platform's own switch are on;
   // every other platform comes back unlimited (limit 0) so it never locks.
-  const { limits: platformLimits, retirePlatforms } = await getEffectivePlatformLimits()
+  const { limits: platformLimits, retireTokens: retirePlatforms, retireTable } = await getEffectivePlatformLimits()
   const maxWindowMs = Math.max(
     60 * 60 * 1000,
     ...Object.values(platformLimits).map((l) => l.windowMs || 0)
@@ -261,7 +262,7 @@ export default async function Home() {
   // ReviveRule): opened by many, none of our comments stuck.
   const revived = await reviveSet(videos).catch(() => new Set<string>())
   const retiredUrls = Array.from(new Set([
-    ...Array.from(retiredUrlSet(videos, clickCounts, retirePlatforms)),
+    ...Array.from(retiredUrlSet(videos, clickCounts, retirePlatforms, retireTable)),
     ...Array.from(await ourRatioRetiredSet(videos).catch(() => new Set<string>())),
   ])).filter((u) => !revived.has(u))
 
@@ -310,7 +311,8 @@ export default async function Home() {
     new Set([...alreadyOpened, ...retiredUrls]),
     FEED_PER_PLATFORM,
     genreMix,
-    recentGenres
+    recentGenres,
+    await getPhotoRankPenalty().catch(() => 1)
   )
 
   // The audience each served link was sorted into, so the page copies a comment

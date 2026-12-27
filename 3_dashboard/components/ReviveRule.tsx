@@ -1,6 +1,7 @@
 'use client'
 
 import { useEffect, useState } from 'react'
+import { genreLabel } from '@/lib/config'
 
 type Rule = {
   enabled: boolean
@@ -15,7 +16,10 @@ type Rule = {
  * stuck, to one product (lib/db ReviveRule). They come back into the feeds even
  * though they are retired, and are served that product only.
  */
-export default function ReviveRule() {
+export default function ReviveRule({ genre = '' }: { genre?: string } = {}) {
+  // With the master genre switch on a genre this is THAT genre's own rule (its product has to be
+  // one of the genre's, and it brings back that genre's links); on All it is the shared rule.
+  const [own, setOwn] = useState(false)
   const [saved, setSaved] = useState<Rule | null>(null)
   const [draft, setDraft] = useState<Rule | null>(null)
   const [products, setProducts] = useState<string[]>([])
@@ -24,8 +28,9 @@ export default function ReviveRule() {
   const [busy, setBusy] = useState(false)
   const [note, setNote] = useState('')
 
-  type Reply = { rule: Rule; products: string[]; active: string[]; covered: number; error?: string }
+  type Reply = { rule: Rule; own?: boolean; products: string[]; active: string[]; covered: number; error?: string }
   const take = (d: Reply) => {
+    setOwn(d.own === true)
     setSaved(d.rule)
     setDraft(d.rule)
     setProducts(d.products || [])
@@ -34,20 +39,21 @@ export default function ReviveRule() {
   }
 
   useEffect(() => {
-    fetch('/api/admin/revive-rule', { cache: 'no-store' })
+    setSaved(null)
+    fetch('/api/admin/revive-rule' + (genre ? `?genre=${encodeURIComponent(genre)}` : ''), { cache: 'no-store' })
       .then((r) => (r.ok ? r.json() : null))
       .then((d) => d && take(d))
       .catch(() => {})
-  }, [])
+  }, [genre])
 
-  async function save(rule: Rule) {
+  async function save(rule: Rule, reset = false) {
     setBusy(true)
     setNote('')
     try {
       const res = await fetch('/api/admin/revive-rule', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ rule }),
+        body: JSON.stringify(reset ? { genre, reset: true } : { rule, ...(genre ? { genre } : {}) }),
       })
       const d = await res.json().catch(() => ({}))
       if (!res.ok) {
@@ -71,6 +77,21 @@ export default function ReviveRule() {
     <div className="mt-3 rounded-lg border border-zinc-800 p-3">
       <div className="flex flex-wrap items-center gap-2 text-xs text-zinc-300">
         <span className="text-sm font-semibold text-white">♻️ Revive opened links with none of ours</span>
+        {genre && (
+          <span className="text-[11px] text-emerald-300/90">
+            {genreLabel(genre)} · {own ? 'own rule' : 'no rule of its own'}
+            {own && (
+              <button
+                type="button"
+                onClick={() => void save(draft ?? saved!, true)}
+                disabled={busy}
+                className="ml-1 underline text-zinc-400 hover:text-zinc-200 disabled:opacity-50"
+              >
+                remove it
+              </button>
+            )}
+          </span>
+        )}
         <span
           className={`text-[11px] rounded px-1.5 py-0.5 border ${
             saved.enabled

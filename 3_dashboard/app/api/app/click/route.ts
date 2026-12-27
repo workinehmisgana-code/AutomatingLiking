@@ -76,13 +76,16 @@ export async function POST(req: NextRequest) {
   try {
     // Quota enforcement is skipped when THIS platform's own Hourly switch is off
     // — each platform is enforced independently, and there is no master switch.
-    const lim = await getEffectivePlatformLimit(platform)
+    // The link's genre decides whose rule applies: a genre with its own quota is held to
+    // it (counting only that genre's clicks), every other genre to the shared one.
+    const linkGenre = await genreOfUrl(url).catch(() => DEFAULT_GENRE)
+    const lim = await getEffectivePlatformLimit(platform, linkGenre)
     // A test account is never held by the hourly limits.
     const enforced = lim.enforced && !(await isTestUser(userId).catch(() => false))
     const { limit, windowMs } = lim
     let recent = 0
     if (enforced) {
-      recent = await countRecentClicks(userId, platform, windowMs)
+      recent = await countRecentClicks(userId, platform, windowMs, lim.custom ? linkGenre : undefined)
       if (limit > 0 && recent >= limit) {
         // Rejected — pick nothing, so a blocked tap doesn't consume a product's
         // turn in this link's rotation.

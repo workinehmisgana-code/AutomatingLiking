@@ -24,6 +24,7 @@ import {
   getLinkCategoriesFor,
   getLinkScans,
   getClusterDateShare,
+  getPhotoRankPenalty,
   type LinkScanRow,
 } from '@/lib/db'
 import { loadVideosJson, retiredUrlSet, type RawVideo } from '@/lib/videos'
@@ -31,7 +32,7 @@ import { missingProducts } from '@/lib/commentScan'
 import { clusterAndOrder } from '@/lib/cluster'
 import { BROKEN_AFTER_MISSES } from '@/lib/linkStats'
 import { interleaveByWeight } from '@/lib/userFeed'
-import { mixOrderings, seedFrom, DEFAULT_DATE_SHARE } from '@/lib/clusterMix'
+import { mixOrderings, seedFrom, DEFAULT_DATE_SHARE, withPhotoPenalty } from '@/lib/clusterMix'
 import {
   GENRES,
   genreOfRow,
@@ -194,7 +195,7 @@ export async function GET(req: NextRequest) {
   // and comes straight back into their list on the next fetch.
   //
   // Retirement applies per platform (hourly quotas are a separate switch).
-  const retired = retiredUrlSet(videos, clickCounts, effective.retirePlatforms)
+  const retired = retiredUrlSet(videos, clickCounts, effective.retireTokens, effective.retireTable)
   // AND THE TIKTOK LINKS OUR COMMENTS ALREADY CROWD: retired by the ratio
   // setting (getOurRatioRetirePct), whatever their click count.
   ;(await ourRatioRetiredSet(videos).catch(() => new Set<string>())).forEach((u) => retired.add(u))
@@ -222,6 +223,8 @@ export async function GET(req: NextRequest) {
   // a per-link draw, seeded by the user so two people working at the same second
   // get different blends while one person's own feed stays stable.
   const dateShare = await getClusterDateShare().catch(() => DEFAULT_DATE_SHARE)
+  // Photos rank later in the search-rank ordering by this factor (admin Links page; 1 = none).
+  const photoPenalty = await getPhotoRankPenalty().catch(() => 1)
   // The genre shares, normalised. Nothing set reads as all-humanizer, which is
   // what every link in the pool was before genres existed.
   // ?genre=<g> — ONE genre only, whatever the mix says. The Comment Tester asks
@@ -268,7 +271,13 @@ export async function GET(req: NextRequest) {
   // which of the two the next link comes from.
   const mixed = (pool: RawVideo[]) =>
     mixOrderings(
-      clusterAndOrder(pool, undefined, 'rank'),
+      // The rank ordering sees photos' ranks scaled; what comes out is the original rows.
+      photoPenalty > 1
+        ? (() => {
+            const byUrl = new Map(pool.map((v) => [v.url, v]))
+            return clusterAndOrder(withPhotoPenalty(pool, photoPenalty), undefined, 'rank').map((v) => byUrl.get(v.url) ?? v)
+          })()
+        : clusterAndOrder(pool, undefined, 'rank'),
       clusterAndOrder(pool, undefined, 'date'),
       dateShare,
       seed,

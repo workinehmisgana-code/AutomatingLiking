@@ -1,12 +1,16 @@
 'use client'
 
 import { useEffect, useState } from 'react'
+import { genreLabel } from '@/lib/config'
 
 /**
  * The ratio retirement setting: a TikTok link leaves every worker's list once
  * our products' comments make up this percentage of its comments.
  */
-export default function OurRatioRetire() {
+export default function OurRatioRetire({ genre = '' }: { genre?: string } = {}) {
+  // With the master genre switch on a genre this is THAT genre's own rule (a value you have not
+  // changed follows the shared one); on All it is the shared rule the other genres follow.
+  const [own, setOwn] = useState({ pct: false, min: false })
   const [pct, setPct] = useState<number | null>(null)
   const [draft, setDraft] = useState('')
   const [minComments, setMinComments] = useState(0)
@@ -16,10 +20,12 @@ export default function OurRatioRetire() {
   const [note, setNote] = useState('')
 
   useEffect(() => {
-    fetch('/api/admin/ratio-retire', { cache: 'no-store' })
+    setPct(null)
+    fetch('/api/admin/ratio-retire' + (genre ? `?genre=${encodeURIComponent(genre)}` : ''), { cache: 'no-store' })
       .then((r) => (r.ok ? r.json() : null))
       .then((d) => {
         if (!d) return
+        setOwn(d.own ?? { pct: false, min: false })
         setPct(d.pct)
         setDraft(String(d.pct))
         setMinComments(Number(d.minComments) || 0)
@@ -27,22 +33,36 @@ export default function OurRatioRetire() {
         setRetired(Number(d.retired) || 0)
       })
       .catch(() => {})
-  }, [])
+  }, [genre])
 
-  async function save(v: number, min: number = Number(minDraft) || 0) {
+  // The retired count follows the comment scan, which keeps landing while the page is open: re-read it
+  // every minute (only the count, so a value being typed is never overwritten).
+  useEffect(() => {
+    const t = setInterval(() => {
+      if (document.hidden) return
+      fetch('/api/admin/ratio-retire' + (genre ? `?genre=${encodeURIComponent(genre)}` : ''), { cache: 'no-store' })
+        .then((r) => (r.ok ? r.json() : null))
+        .then((d) => d && setRetired(Number(d.retired) || 0))
+        .catch(() => {})
+    }, 60_000)
+    return () => clearInterval(t)
+  }, [genre])
+
+  async function save(v: number, min: number = Number(minDraft) || 0, reset = false) {
     setBusy(true)
     setNote('')
     try {
       const res = await fetch('/api/admin/ratio-retire', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ pct: v, minComments: min }),
+        body: JSON.stringify(reset ? { genre, reset: true } : { pct: v, minComments: min, ...(genre ? { genre } : {}) }),
       })
       const d = await res.json().catch(() => ({}))
       if (!res.ok) {
         setNote(d?.error || 'Could not save.')
         return
       }
+      setOwn(d.own ?? { pct: false, min: false })
       setPct(d.pct)
       setDraft(String(d.pct))
       setMinComments(Number(d.minComments) || 0)
@@ -61,6 +81,24 @@ export default function OurRatioRetire() {
     <div className="mt-3 rounded-lg border border-zinc-800 p-3">
       <div className="flex flex-wrap items-center gap-2 text-xs text-zinc-300">
         <span className="text-sm font-semibold text-white">🎯 TikTok: retire by our comment share</span>
+        {genre && (
+          <span className="text-[11px] text-emerald-300/90">
+            {genreLabel(genre)} ·{' '}
+            {own.pct || own.min
+              ? `own${own.pct && own.min ? '' : own.pct ? ' percentage' : ' minimum'}, the rest shared`
+              : 'shared'}
+            {(own.pct || own.min) && (
+              <button
+                type="button"
+                onClick={() => void save(0, 0, true)}
+                disabled={busy}
+                className="ml-1 underline text-zinc-400 hover:text-zinc-200 disabled:opacity-50"
+              >
+                use shared
+              </button>
+            )}
+          </span>
+        )}
         <span
           className={`text-[11px] rounded px-1.5 py-0.5 border ${
             pct > 0

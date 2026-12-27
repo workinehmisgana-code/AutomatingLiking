@@ -14,10 +14,13 @@ import { cached, TTL } from './poolCache'
 import {
   GENRES,
   genreOfRow,
+  retiresHere,
   RANK_CLUSTER_COUNT,
   DATE_CLUSTER_COUNT,
   PRODUCTS,
   retireThreshold,
+  retireParamsFor,
+  type RetireTable,
   DEFAULT_SEARCH_FIELDS,
   isSearchField,
   type SearchField,
@@ -46,10 +49,12 @@ import {
   getLinkStatsForUrls,
   getChannelBiosForHandles,
   getRatioRetiredAmong,
+  getPhotoRankPenalty,
 } from './db'
 import { overlayStats } from './linkStats'
 import { parsePostedDate } from './cluster'
 import { isPhotoLink } from './dateScore'
+import { penalisedRank } from './clusterMix'
 
 /** One row as the client renders it. Carries its own title and click count, so
  *  the browser never needs the 36k-entry title map or the whole click table. */
@@ -375,6 +380,7 @@ export type BuiltLinks = {
   uploadDays: string[]
   products: string[]
   retirePlatforms: string[]
+  retireTable?: RetireTable
 }
 
 export function buildAdminLinks(product: string, needs: readonly LinkNeed[] = ALL_NEEDS): Promise<BuiltLinks> {
@@ -401,7 +407,7 @@ async function buildAdminLinksUncached(product: string, needs: Set<LinkNeed>): P
       loadVideosJson().catch(() => []),
       getUnrelatedCountsByUrl().catch(() => ({}) as Record<string, number>),
       getBlockedChannelCounts().catch(() => ({}) as Record<string, number>),
-      getEffectivePlatformLimits().catch(() => ({ retirePlatforms: new Set<string>() })),
+      getEffectivePlatformLimits().catch(() => ({ retireTokens: new Set<string>(), retireTable: undefined as RetireTable | undefined })),
       // Blocked FOR THIS LINK'S GENRE: what the serve paths withhold. The any-genre
       // list above is for the channel counts.
       getBlockedPoolUrls().catch(() => [] as string[]),
@@ -413,13 +419,13 @@ async function buildAdminLinksUncached(product: string, needs: Set<LinkNeed>): P
     opt('categories', getLinkCategories, {} as Record<string, string>),
     opt('bios', getChannelBios, {} as Record<string, string>),
     opt('stats', getLinkStats, {} as Record<string, LinkStat>),
-    opt('ratio', ratioRetiredHits, null as Set<string> | null),
+    opt('ratio', ratioRetiredHits, null as { has(url: string, genre: string): boolean } | null),
   ])
   const ratioRetired = new Set<string>()
   if (ratioHits) {
-    for (const v of videos as { url?: unknown; platform?: unknown }[]) {
+    for (const v of videos as { url?: unknown; platform?: unknown; genre?: unknown }[]) {
       const url = String(v.url ?? '')
-      if (url && String(v.platform ?? '') === 'tiktok' && ratioHits.has(url)) ratioRetired.add(url)
+      if (url && String(v.platform ?? '') === 'tiktok' && ratioHits.has(url, genreOfRow(v))) ratioRetired.add(url)
     }
   }
   if (needs.has('stats')) overlayStats(videos as unknown as { url?: unknown }[], linkStats)
@@ -456,7 +462,7 @@ async function buildAdminLinksUncached(product: string, needs: Set<LinkNeed>): P
       scanTotal: coverage[url]?.total ?? null,
       scanComplete: coverage[url]?.complete ?? false,
       blocked: blockedSet.has(url),
-      retireAt: retireThreshold(platform, like),
+      retireAt: retireThreshold(platform, like, retireParamsFor(effective.retireTable, genreOfRow(v), platform)),
       ratioRetired: ratioRetired.has(url),
       rankCluster: 0,
       dateCluster: 0,
@@ -498,7 +504,11 @@ async function buildAdminLinksUncached(product: string, needs: Set<LinkNeed>): P
     list.push(r)
     byPlatform.set(key, list)
   }
-  const rankKey = (l: AdminLinkRow) => (l.search_rank > 0 ? l.search_rank : Number.MAX_SAFE_INTEGER)
+  // Photos' ranks are scaled by the admin's photo penalty, the same as in the feeds, so the
+  // cluster shown here is the one served. Only the ORDER uses it: search_rank stays as scraped.
+  const photoPenalty = await getPhotoRankPenalty().catch(() => 1)
+  const rankKey = (l: AdminLinkRow) =>
+    l.search_rank > 0 ? penalisedRank(l.url, l.search_rank, photoPenalty) : Number.MAX_SAFE_INTEGER
   // Best-first (assignClusters sorts ascending, so smaller = earlier cluster).
   //
   // All-or-nothing, mirroring clusterAndOrder: once ANY link carries a composite
@@ -558,7 +568,7 @@ async function buildAdminLinksUncached(product: string, needs: Set<LinkNeed>): P
     l.channelBlocked = st?.blocked ?? 0
   }
 
-  const retireSet = new Set(Array.from(effective.retirePlatforms))
+  const retireSet = new Set(Array.from(effective.retireTokens))
   const counts: LinkCounts = {
     total: rows.length,
     byPlatform: {},
@@ -569,7 +579,7 @@ async function buildAdminLinksUncached(product: string, needs: Set<LinkNeed>): P
   }
   for (const l of rows) {
     counts.byPlatform[l.platform] = (counts.byPlatform[l.platform] ?? 0) + 1
-    if (counts.retired !== null && (l.ratioRetired || (retireSet.has(l.platform) && l.clicks >= l.retireAt))) counts.retired++
+    if (counts.retired !== null && (l.ratioRetired || (retiresHere(retireSet, l.genre, l.platform) && l.clicks >= l.retireAt))) counts.retired++
     if (l.unrelated > 0) counts.unrelated++
     if (l.blocked) counts.blocked++
     else if (l.date_only) counts.dateOnly++
@@ -592,7 +602,8 @@ async function buildAdminLinksUncached(product: string, needs: Set<LinkNeed>): P
     genres,
     uploadDays,
     products,
-    retirePlatforms: Array.from(effective.retirePlatforms),
+    retirePlatforms: Array.from(effective.retireTokens),
+    retireTable: effective.retireTable,
   }
 }
 
@@ -756,7 +767,7 @@ export function filterAdminLinks(
   const clusterOf = (l: AdminLinkRow) =>
     clusterBy === 'rank' ? l.rankCluster : clusterBy === 'date' ? l.dateCluster : l.combinedCluster
   const isRetired = (l: AdminLinkRow) =>
-    l.ratioRetired || (retireSet.has(l.platform) && l.clicks >= l.retireAt)
+    l.ratioRetired || (retiresHere(retireSet, l.genre, l.platform) && l.clicks >= l.retireAt)
 
   return rows.filter((l) => {
     // "Cluster by: Search rank" means exactly that: only links that HAVE a
@@ -911,7 +922,8 @@ export async function hydrateAdminLinks(
   rows: AdminLinkRow[],
   product: string,
   have: ReadonlySet<LinkNeed>,
-  retirePlatforms: readonly string[]
+  retirePlatforms: readonly string[],
+  retireTable?: RetireTable
 ): Promise<AdminLinkRow[]> {
   if (rows.length === 0) return rows
   const urls = rows.map((r) => r.url)
@@ -925,7 +937,7 @@ export async function hydrateAdminLinks(
     have.has('categories') ? none(null) : getLinkCategoriesFor(urls).catch(() => ({}) as Record<string, string>),
     have.has('bios') ? none(null) : getChannelBiosForHandles(handles).catch(() => ({}) as Record<string, string>),
     have.has('stats') ? none(null) : getLinkStatsForUrls(urls).catch(() => ({}) as Record<string, LinkStat>),
-    have.has('ratio') ? none(null) : getRatioRetiredAmong(urls).catch(() => new Set<string>()),
+    have.has('ratio') ? none(null) : getRatioRetiredAmong(rows.map((r) => ({ url: r.url, genre: r.genre }))).catch(() => new Set<string>()),
   ])
   const active = product || PRODUCTS[0] || ''
   return rows.map((r) => {
@@ -943,7 +955,7 @@ export async function hydrateAdminLinks(
     if (stats) {
       const st = stats[r.url]
       if (st) {
-        if (st.hearts !== null) { o.like_count = st.hearts; o.retireAt = retireThreshold(r.platform, st.hearts) }
+        if (st.hearts !== null) { o.like_count = st.hearts; o.retireAt = retireThreshold(r.platform, st.hearts, retireParamsFor(retireTable, r.genre, r.platform)) }
         if (st.views !== null) o.views = st.views > 0 ? st.views : null
         o.statsAt = st.fetchedAt
       }
