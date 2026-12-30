@@ -35,10 +35,9 @@ import notify
 console.fix()
 
 HERE = Path(__file__).resolve().parent
-UA = (
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-    "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
-)
+# The version comes from the installed Chromium (ua.py), not a number typed here: a frozen
+# "Chrome/124" makes Google show "This browser version is no longer supported".
+from ua import UA
 
 
 # One browser profile per SITE as well as per account. A Chromium user data

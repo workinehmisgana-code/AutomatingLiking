@@ -6,9 +6,22 @@ import random
 import threading
 import time
 
+import accounts
 import adb
 import poster
 import tiktok
+
+# ONE JOB PER PHONE AT A TIME. Several accounts can live on one phone (each has its own Worker,
+# schedule and queue), but they share its screen, so the phone's lock is taken for the whole of
+# a job. An account whose time has come while the phone is busy simply waits for the next
+# tick, and misses its window only if the wait outlasts the grace period.
+_hw_locks = {}
+_hw_guard = threading.Lock()
+
+
+def hw_lock(hw):
+    with _hw_guard:
+        return _hw_locks.setdefault(hw, threading.Lock())
 
 
 # ---- daily plan (pure functions over one phone's store) -------------
@@ -86,6 +99,7 @@ class Worker:
     def __init__(self, phone, st):
         self.phone, self.st, self.hw = phone, st, phone["hw"]
         self.lock = threading.Lock()
+        self.hw_lock = hw_lock(self.hw)
         self.stop_flag = threading.Event()
         self.job = None  # {"kind","label","started"}
         self.last = None  # {"kind","status","message","at"}
@@ -102,7 +116,7 @@ class Worker:
             m = [p for p in adb.phone_list() if p["hw"] == self.hw]
             if m:
                 v.update(connected=True, model=m[0]["model"], via="Wi-Fi" if adb._wireless(m[0]["transports"][0]) else "USB")
-                if not self.busy():  # don't add adb traffic while a job is driving the phone
+                if not self.busy() and not self.phone_busy():  # no adb traffic while a job drives the phone
                     d = adb.Device(hw=self.hw)
                     pct, charging = d.battery()
                     v.update(battery=pct, charging=charging, screen=f"{d.w}x{d.h}",
@@ -118,9 +132,16 @@ class Worker:
     def busy(self):
         return self.job is not None
 
+    def phone_busy(self):
+        """Another account on the same phone is running a job."""
+        return self.hw_lock.locked() and not self.busy()
+
     def start_job(self, kind, minutes=None, on_done=None):
         if not self.lock.acquire(blocking=False):
             return False, "this phone is busy with another job"
+        if not self.hw_lock.acquire(blocking=False):
+            self.lock.release()
+            return False, "the phone is busy with another account's job"
         self.stop_flag.clear()
         self.job = {"kind": kind, "label": f"browsing ~{minutes:g} min" if kind == "browse" else "posting a video",
                     "started": time.time()}
@@ -136,11 +157,15 @@ class Worker:
         try:
             cfg = st.load()
             dev = adb.Device(hw=self.hw)
+            if self.phone.get("account"):  # TikTok is on whichever account was used last: switch first
+                accounts.ensure_account(dev, cfg, self.phone["account"], log=st.log, stop=self.stop_flag.is_set)
             if kind == "browse":
                 tiktok.Session(dev, cfg, log=st.log, rec=st.record, stop=self.stop_flag.is_set).run(minutes)
                 status, msg = "done", "stopped" if self.stop_flag.is_set() else "browsing session finished"
             else:
                 status, msg = poster.post_next(dev, cfg, st, stop=self.stop_flag.is_set)
+        except tiktok.Stop:
+            status, msg = "failed", "stopped"
         except Exception as e:
             status, msg = "failed", str(e)
             st.log(f"job failed: {e}")
@@ -148,6 +173,7 @@ class Worker:
         finally:
             self.last = {"kind": kind, "status": status, "message": msg, "at": time.strftime("%H:%M:%S")}
             self.job = None
+            self.hw_lock.release()
             self.lock.release()
         st.log(f"{kind} job: {status}: {msg}")
         if on_done:

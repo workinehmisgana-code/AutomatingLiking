@@ -177,13 +177,14 @@ function ago(t) { return t ? t.slice(11, 16) : ''; }
 function phonesPage() {
   const cards = PHS.map(p => {
     const d = p.device || {}, t = p.today || {};
-    return `<div class="card pcard"><div class="bar"><span class="dot ${p.job ? 'run' : d.connected ? 'ok' : 'bad'}"></span><b style="font-size:16px">${esc(p.name)}</b>
+    return `<div class="card pcard"><div class="bar"><span class="dot ${p.job ? 'run' : d.connected ? 'ok' : 'bad'}"></span><b style="font-size:16px">${esc(p.name)}</b>${p.account ? ` <span class="muted">@${esc(p.account)}</span>` : ''}
       <span class="muted">${d.connected ? `${esc(d.model || '')} · ${d.via || ''} · battery ${d.battery ?? '?'}%${d.charging ? ' (charging)' : ''}` : 'not connected'}</span>
       <span style="flex:1"></span>
       <button class="btn sm" onclick="openPhone('${p.id}')">Open</button>
       <button class="btn sec sm" onclick="renamePhone('${p.id}')">Rename</button>
+      <button class="btn sec sm" title="Which TikTok account this entry runs as. Several entries can share one phone; they take turns." onclick="setAccount('${p.id}')">Account</button>
       <button class="btn sec sm" onclick="removePhone('${p.id}')">Remove</button></div>
-      <p>${p.job ? `<b>${esc(p.job.label)}</b> <span class="muted">${p.job.elapsed}s</span> <button class="btn bad sm" onclick="act(()=>api('/api/p/${p.id}/stop',{}))">Stop</button>` : '<span class="muted">Idle</span>'}
+      <p>${p.waiting_for_phone ? '<span class="warn">Waiting: the phone is busy with another account</span> &nbsp;·&nbsp; ' : ''}${p.job ? `<b>${esc(p.job.label)}</b> <span class="muted">${p.job.elapsed}s</span> <button class="btn bad sm" onclick="act(()=>api('/api/p/${p.id}/stop',{}))">Stop</button>` : '<span class="muted">Idle</span>'}
         &nbsp;·&nbsp; <label class="toggle"><input type="checkbox" ${p.automation ? 'checked' : ''} onchange="act(()=>api('/api/p/${p.id}/automation',{enabled:this.checked}))"> Automation ${p.automation ? '<b style="color:var(--ok)">ON</b>' : 'off'}</label></p>
       <p class="muted">${p.next ? `Next: ${p.next.kind === 'post' ? 'post' : 'browse'} at ${ago(p.next.at)}` : 'Nothing pending today'} · ${p.queue} video${p.queue === 1 ? '' : 's'} queued${p.dry_run ? ' · <span class="warn">dry run</span>' : ''}
         · today: ${t.videos || 0} watched, ${t.likes || 0} liked, ${t.posts || 0} posted${t.errors ? `, <span class="warn">${t.errors} errors</span>` : ''}
@@ -195,7 +196,10 @@ function phonesPage() {
     <button class="btn sec sm" onclick="act(()=>api('/api/phones/automation',{enabled:false}),'Automation OFF for all')">OFF for all</button></div>` : ''}
   ${cards || '<div class="card"><p class="muted" style="margin:0">No phones added yet. Connect one below, then add it.</p></div>'}
   <h3>Connected phones</h3><div class="card">${DET.length ? DET.map((x, i) => `<div class="row"><div class="lab"><b>${esc(x.model || 'Android phone')}</b><small>${esc(x.hw)} · ${x.transports.map(t => (/_adb-tls|:/.test(t) ? 'Wi-Fi' : 'USB')).join(' + ')}</small></div>
-      <div class="ctl">${x.registered ? `<span class="muted">Managed as <b>${esc((PHS.find(p => p.id === x.registered) || {}).name || x.registered)}</b></span>`
+      <div class="ctl">${x.registered ? `<span class="muted">Managed as ${(x.entries || [x.registered]).map(id => { const p = PHS.find(q => q.id === id) || {}; return `<b>${esc(p.name || id)}</b>`; }).join(', ')}</span><br>
+        <input type="text" id="ac${i}" list="al${i}" placeholder="another account's @handle" style="width:190px"><datalist id="al${i}"></datalist>
+        <button class="btn sec sm" title="Opens TikTok's Switch account list on the phone and reads the handles" onclick="readAccounts('${esc(x.hw)}', ${i})">Read accounts</button>
+        <button class="btn sm" onclick="addPhone('${esc(x.hw)}', ${i}, $('#ac${i}').value)">Add account</button>`
         : `<input type="text" id="nm${i}" placeholder="Name, e.g. Phone ${PHS.length + 1}" style="width:200px"> <button class="btn sm" onclick="addPhone('${esc(x.hw)}', ${i})">Add this phone</button>`}</div></div>`).join('')
       : '<p class="muted" style="margin:0">No phone detected. Pair and connect one below, or plug it in with USB debugging on.</p>'}</div>
   <h3>Pair a new phone (once per phone)</h3><div class="card"><p class="muted" style="margin-top:0">On the phone: Settings → Developer options → Wireless debugging → Pair device with pairing code.</p>
@@ -204,7 +208,12 @@ function phonesPage() {
   <h3>Connect</h3><div class="card"><p class="muted" style="margin-top:0">The IP address & port on the main Wireless debugging screen (a different port from pairing). Needed after a reboot or Wi-Fi change.</p>
     <div class="bar"><input type="text" id="cip" placeholder="IP:PORT" style="width:260px"><button class="btn sm" onclick="devAct('connect',$('#cip').value)">Connect</button></div></div>`;
 }
-async function addPhone(hw, i) { const r = await act(() => api('/api/phones/add', {hw, name: ($('#nm' + i) || {}).value || ''}), 'Phone added'); if (r) { await refreshPhones(); render(); } }
+async function addPhone(hw, i, account) { const r = await act(() => api('/api/phones/add', {hw, name: ($('#nm' + i) || {}).value || '', account: account || ''}), account ? 'Account added' : 'Phone added'); if (r) { await refreshPhones(); render(); } }
+async function setAccount(id) { const p = PHS.find(q => q.id === id) || {}; const a = prompt('TikTok @handle this entry runs as (leave empty to use whichever account is signed in on the phone)', p.account || ''); if (a === null) return;
+  const r = await act(() => api('/api/phones/account', {id, account: a}), 'Account saved'); if (r) { await refreshPhones(); render(); } }
+async function readAccounts(hw, i) { const r = await act(() => api('/api/phones/accounts', {hw}), 'Read the accounts on the phone');
+  if (r && r.accounts) { $('#al' + i).innerHTML = r.accounts.map(a => `<option value="${esc(a.handle)}">`).join(''); const free = r.accounts.find(a => !PHS.some(p => p.hw === hw && p.account === a.handle)); if (free) $('#ac' + i).value = free.handle;
+    toast('Signed in: ' + r.accounts.map(a => '@' + a.handle + (a.current ? ' (active)' : '')).join(', ')); } }
 async function renamePhone(id) { const n = prompt('Name for this phone', (PHS.find(p => p.id === id) || {}).name); if (n && n.trim()) { await act(() => api('/api/phones/rename', {id, name: n}), 'Renamed'); await refreshPhones(); render(); } }
 async function removePhone(id) { if (!confirm('Stop managing this phone? Its settings, queue and history stay on disk; nothing is deleted from the phone.')) return;
   await act(() => api('/api/phones/remove', {id}), 'Removed'); await refreshPhones(); render(); }

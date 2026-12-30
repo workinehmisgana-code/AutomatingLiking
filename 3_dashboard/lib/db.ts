@@ -11,6 +11,7 @@ import {
   clampGenreShare,
   DEFAULT_GENRE,
   isPersonal,
+  isBrandCom,
   retireTokens as retireTokens_,
   defaultRetireParams,
   clampRetireParams,
@@ -586,6 +587,9 @@ export function ensureClickedTable(): Promise<void> {
         -- in search results and only become /photo/<id> in the browser, so the
         -- URL cannot identify them. The counts refresh reads it for free.
         ALTER TABLE link_stat ADD COLUMN IF NOT EXISTS is_photo BOOLEAN;
+        -- The video's length in seconds, read from the same TikTok page as the
+        -- counts. NULL = not read yet, and for photo posts (they have none).
+        ALTER TABLE link_stat ADD COLUMN IF NOT EXISTS duration_sec INT;
       `)
       .then(() => undefined)
       .catch((e) => {
@@ -6123,34 +6127,46 @@ export interface LinkStat {
   hearts: number | null
   views: number | null
   isPhoto: boolean | null
+  /** Video length in seconds; null until read, and for photo posts. */
+  durationSec: number | null
   fetchedAt: string
 }
 
 /** Upsert refreshed counts. Null fields leave the stored value alone. */
 export async function saveLinkStats(
-  stats: { url: string; hearts: number | null; views: number | null; isPhoto?: boolean | null }[]
+  stats: {
+    url: string
+    hearts: number | null
+    views: number | null
+    isPhoto?: boolean | null
+    duration?: number | null
+  }[]
 ): Promise<number> {
   // The table behind these cached reads is about to change; the next
   // reader rebuilds rather than being served last minute's answer.
   invalidate('linkStats')
   const clean = stats.filter(
-    (s) => s.url && (s.hearts !== null || s.views !== null || (s.isPhoto ?? null) !== null)
+    (s) =>
+      s.url &&
+      (s.hearts !== null || s.views !== null || (s.isPhoto ?? null) !== null || (s.duration ?? null) !== null)
   )
   if (clean.length === 0) return 0
   await ensureClickedTable()
   const { rowCount } = await pool.query(
-    `INSERT INTO link_stat (url, heart_count, view_count, is_photo)
-     SELECT u, h, v, p FROM unnest($1::text[], $2::bigint[], $3::bigint[], $4::boolean[]) AS x(u, h, v, p)
+    `INSERT INTO link_stat (url, heart_count, view_count, is_photo, duration_sec)
+     SELECT u, h, v, p, d FROM unnest($1::text[], $2::bigint[], $3::bigint[], $4::boolean[], $5::int[]) AS x(u, h, v, p, d)
      ON CONFLICT (url) DO UPDATE SET
        heart_count = COALESCE(EXCLUDED.heart_count, link_stat.heart_count),
        view_count  = COALESCE(EXCLUDED.view_count,  link_stat.view_count),
        is_photo    = COALESCE(EXCLUDED.is_photo,    link_stat.is_photo),
+       duration_sec = COALESCE(EXCLUDED.duration_sec, link_stat.duration_sec),
        fetched_at  = now()`,
     [
       clean.map((s) => s.url),
       clean.map((s) => s.hearts),
       clean.map((s) => s.views),
       clean.map((s) => s.isPhoto ?? null),
+      clean.map((s) => (s.duration == null ? null : Math.round(s.duration))),
     ]
   )
   return rowCount ?? 0
@@ -6162,7 +6178,7 @@ export function getLinkStats(): Promise<Record<string, LinkStat>> {
   // Watched: only the counts refreshed since (fetched_at) are read again.
   return watchStamped('linkStats', 'link_stat', TTL.pool, getLinkStatsUncached, async (prev, mark) => {
     const { rows } = await pool.query<LinkStatRow>(
-      `SELECT url, heart_count, view_count, is_photo, fetched_at FROM link_stat
+      `SELECT url, heart_count, view_count, is_photo, duration_sec, fetched_at FROM link_stat
         WHERE fetched_at > $1::timestamptz - ${DELTA_MARGIN}`,
       [mark]
     )
@@ -6175,6 +6191,7 @@ interface LinkStatRow {
   heart_count: string | null
   view_count: string | null
   is_photo: boolean | null
+  duration_sec: number | null
   fetched_at: Date
 }
 
@@ -6184,6 +6201,7 @@ function linkStatOf(r: LinkStatRow): LinkStat {
     hearts: r.heart_count === null ? null : Number(r.heart_count),
     views: r.view_count === null ? null : Number(r.view_count),
     isPhoto: r.is_photo,
+    durationSec: r.duration_sec,
     fetchedAt: r.fetched_at.toISOString(),
   }
 }
@@ -6191,7 +6209,7 @@ function linkStatOf(r: LinkStatRow): LinkStat {
 async function getLinkStatsUncached(): Promise<Record<string, LinkStat>> {
   await ensureClickedTable()
   const { rows } = await pool.query<LinkStatRow>(
-    'SELECT url, heart_count, view_count, is_photo, fetched_at FROM link_stat'
+    'SELECT url, heart_count, view_count, is_photo, duration_sec, fetched_at FROM link_stat'
   )
   const out: Record<string, LinkStat> = {}
   for (const r of rows) out[r.url] = linkStatOf(r)
@@ -8045,6 +8063,8 @@ export function ensureAdminTables(): Promise<void> {
         ALTER TABLE product_comment_setting ADD COLUMN IF NOT EXISTS link_aware BOOLEAN NOT NULL DEFAULT true;
         -- How personal comments sound: personal | balanced | impersonal (CommentStyle.personal).
         ALTER TABLE product_comment_setting ADD COLUMN IF NOT EXISTS personal TEXT NOT NULL DEFAULT 'balanced';
+        -- The name written as "name.com" (off | on | mix; CommentStyle.brandCom).
+        ALTER TABLE product_comment_setting ADD COLUMN IF NOT EXISTS brand_com TEXT NOT NULL DEFAULT 'off';
         -- Question style vs plain statements. Defaults TRUE because that is what
         -- the generator was switched to; a row written before this column existed
         -- picks it up as well, which is intended - the two styles are a choice to
@@ -8381,6 +8401,7 @@ export async function getProductCommentSettings(
     style_mix: string[] | null
     link_aware: boolean | null
     personal: string | null
+    brand_com: string | null
     top_enabled: boolean
     top_count: number
     top_rank: string
@@ -8388,7 +8409,7 @@ export async function getProductCommentSettings(
     top_aliases: string[] | null
     voice_bands: unknown
   }>(
-    `SELECT word_min, word_max, emoji, split_brand, quote_brand, voice, in_sentence, style_mix, link_aware, personal,
+    `SELECT word_min, word_max, emoji, split_brand, quote_brand, voice, in_sentence, style_mix, link_aware, personal, brand_com,
             top_enabled, top_count, top_rank, top_days, top_aliases, voice_bands
        FROM product_comment_setting WHERE product = $1`,
     [product]
@@ -8416,6 +8437,7 @@ export async function getProductCommentSettings(
       mix: normaliseMix(r.style_mix),
       linkAware: r.link_aware !== false,
       personal: isPersonal(r.personal) ? r.personal : 'balanced',
+      brandCom: isBrandCom(r.brand_com) ? r.brand_com : 'off',
     },
   }
 }
@@ -8448,8 +8470,8 @@ export async function setProductCommentStyle(product: string, style: CommentStyl
   // The row may not exist yet — a product whose band was never touched still
   // needs somewhere to put the style, so this inserts the defaults alongside it.
   await pool.query(
-    `INSERT INTO product_comment_setting (product, word_min, word_max, emoji, split_brand, quote_brand, voice, in_sentence, style_mix, link_aware, personal, updated_at)
-     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, now())
+    `INSERT INTO product_comment_setting (product, word_min, word_max, emoji, split_brand, quote_brand, voice, in_sentence, style_mix, link_aware, personal, brand_com, updated_at)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, now())
      ON CONFLICT (product) DO UPDATE SET
        emoji = EXCLUDED.emoji,
        split_brand = EXCLUDED.split_brand,
@@ -8459,10 +8481,12 @@ export async function setProductCommentStyle(product: string, style: CommentStyl
        style_mix = EXCLUDED.style_mix,
        link_aware = EXCLUDED.link_aware,
        personal = EXCLUDED.personal,
+       brand_com = EXCLUDED.brand_com,
        updated_at = now()`,
     [product, COMMENT_WORD_MIN, COMMENT_WORD_MAX, style.emoji, style.splitBrand, style.quoteBrand,
      style.voice, style.inSentence === true, normaliseMix(style.mix), style.linkAware !== false,
-     isPersonal(style.personal) ? style.personal : 'balanced']
+     isPersonal(style.personal) ? style.personal : 'balanced',
+     isBrandCom(style.brandCom) ? style.brandCom : 'off']
   )
 }
 
@@ -13034,7 +13058,7 @@ export async function getLinkStatsForUrls(urls: string[]): Promise<Record<string
   if (urls.length === 0) return {}
   await ensureClickedTable()
   const { rows } = await pool.query<LinkStatRow>(
-    'SELECT url, heart_count, view_count, is_photo, fetched_at FROM link_stat WHERE url = ANY($1::text[])',
+    'SELECT url, heart_count, view_count, is_photo, duration_sec, fetched_at FROM link_stat WHERE url = ANY($1::text[])',
     [urls]
   )
   const out: Record<string, LinkStat> = {}
@@ -13084,4 +13108,56 @@ export async function getRatioRetiredAmong(links: { url: string; genre: string }
     for (const r of rows) out.add(r.url)
   }
   return out
+}
+
+// ── COMMENTS HANDED TO THE LIKER ────────────────────────────────────────────
+//
+// /api/links/comment does not record a click (a liker's comment is not a
+// worker's work), so until the comment scan finds a comment on TikTok the
+// dashboard has no idea it was handed out — and the next account asking for
+// the same link got a style that was already about to be there (question
+// after question). This remembers what was handed out, per link and product,
+// for a day, so the style spread (lib/commentStyleSig pickForLink) counts it.
+let likerServedReady: Promise<void> | null = null
+function ensureLikerServed(): Promise<void> {
+  if (!likerServedReady) {
+    likerServedReady = pool
+      .query(
+        `CREATE TABLE IF NOT EXISTS liker_served_comment (
+           url     TEXT NOT NULL,
+           product TEXT NOT NULL,
+           text    TEXT NOT NULL,
+           at      TIMESTAMPTZ NOT NULL DEFAULT now()
+         );
+         CREATE INDEX IF NOT EXISTS liker_served_comment_url ON liker_served_comment (url);`
+      )
+      .then(() => undefined)
+      .catch((e) => {
+        likerServedReady = null
+        throw e
+      })
+  }
+  return likerServedReady
+}
+
+export async function getLikerServedTexts(url: string, product: string): Promise<string[]> {
+  await ensureLikerServed()
+  const { rows } = await pool.query<{ text: string }>(
+    `SELECT text FROM liker_served_comment
+      WHERE url = $1 AND product = $2 AND at > now() - interval '24 hours'`,
+    [url, product]
+  )
+  return rows.map((r) => r.text)
+}
+
+export async function recordLikerServed(url: string, product: string, text: string): Promise<void> {
+  await ensureLikerServed()
+  await pool.query(
+    `INSERT INTO liker_served_comment (url, product, text) VALUES ($1, $2, $3)`,
+    [url, product, text]
+  )
+  // Old rows are worthless after a day; trim occasionally so the table stays small.
+  if (Math.random() < 0.02) {
+    await pool.query(`DELETE FROM liker_served_comment WHERE at < now() - interval '2 days'`)
+  }
 }

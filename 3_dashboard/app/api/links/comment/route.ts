@@ -1,5 +1,15 @@
 import { NextResponse, type NextRequest } from 'next/server'
-import { activeProductsForPlatform, getLinkCategory, pickFairProductForUrl } from '@/lib/db'
+import {
+  activeProductsForPlatform,
+  getLinkCategory,
+  pickFairProductForUrl,
+  getLinkCommentTexts,
+  getLikerServedTexts,
+  recordLikerServed,
+} from '@/lib/db'
+import { pickForLink } from '@/lib/commentStyleSig'
+import { getProductCommentSettings } from '@/lib/db'
+import { withBrandCom, COMMENT_WORD_MIN, COMMENT_WORD_MAX } from '@/lib/config'
 import { DEFAULT_GENRE, productsInGenre } from '@/lib/config'
 import { genreOfUrl } from '@/lib/videos'
 import { getFreshCategoryComments, commentInStyle } from '@/lib/commentGen'
@@ -123,12 +133,38 @@ export async function GET(req: NextRequest) {
     )
   }
 
+  // A STYLE THE LINK DOES NOT HAVE YET, as the app's serving does it: what of
+  // this product is already under the video (found by the comment scan, handed
+  // out to the workers, or handed to the liker in the last day) decides which
+  // style is next, so a question is not followed by another question until the
+  // other styles have been used there. A failed read means no preference.
+  const [seen, handed] = await Promise.all([
+    getLinkCommentTexts(url, product).catch(() => ({ found: [] as string[], served: [] as string[] })),
+    getLikerServedTexts(url, product).catch(() => [] as string[]),
+  ])
+  const chosen = pickForLink(
+    clean.map((text) => ({ text })),
+    product,
+    seen.found,
+    [...seen.served, ...handed],
+    ['quoted', 'split'] // the name's form is not a style to rotate
+  )
+  const picked = chosen?.pick.text ?? clean[Math.floor(Math.random() * clean.length)]
+  // The name as "name.com" or alone, per the product's setting on the comments page.
+  const { style: nameStyle } = await getProductCommentSettings(product, {
+    min: COMMENT_WORD_MIN,
+    max: COMMENT_WORD_MAX,
+  }).catch(() => ({ style: { brandCom: 'off' as const } }))
+  const comment = withBrandCom(picked, product, nameStyle.brandCom)
+  await recordLikerServed(url, product, comment).catch(() => undefined)
+
   return NextResponse.json({
     ok: true,
     url,
     product,
     category,
-    comment: clean[Math.floor(Math.random() * clean.length)],
+    comment,
+    style: chosen?.style ?? null,
     pool: clean.length,
   })
 }

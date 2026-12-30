@@ -11,6 +11,7 @@ import {
   DEFAULT_COMMENT_STYLE,
   isCommentVoice,
   isPersonal,
+  isBrandCom,
   normaliseMix,
   isTopListRank,
   clampTopList,
@@ -116,6 +117,7 @@ export async function POST(req: NextRequest) {
     mix: body?.mix !== undefined ? normaliseMix(body.mix) : (current.style.mix ?? []),
     linkAware: flag(body?.linkAware, current.style.linkAware !== false),
     personal: isPersonal(body?.personal) ? body.personal : (current.style.personal ?? 'balanced'),
+    brandCom: isBrandCom(body?.brandCom) ? body.brandCom : (current.style.brandCom ?? 'off'),
   }
   // Same rule for the top list: only the keys that were sent are changed, so a
   // save from the length form cannot switch the serving source off.

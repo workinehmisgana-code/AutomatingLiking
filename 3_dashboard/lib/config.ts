@@ -1010,6 +1010,57 @@ export interface CommentStyle {
    * existed still parses.
    */
   personal?: Personal
+  /**
+   * THE NAME WITH ".com": "purifytext.com" instead of "purifytext". 'off' (or
+   * absent) = the name alone; 'on' = every comment writes it as a domain;
+   * 'mix' = about half do. Applied when a comment is SERVED, to whatever is
+   * stored, so it takes effect at once without regenerating. A domain is one
+   * word, so it overrides the split/quoted forms for the comments it applies to.
+   */
+  brandCom?: BrandCom
+}
+
+export type BrandCom = 'off' | 'on' | 'mix'
+export const BRAND_COM_MODES: readonly BrandCom[] = ['off', 'on', 'mix'] as const
+export function isBrandCom(v: unknown): v is BrandCom {
+  return typeof v === 'string' && (BRAND_COM_MODES as readonly string[]).includes(v)
+}
+
+/**
+ * The comment with the product's name written as "name.com" or as the name
+ * alone, per `mode`. Idempotent: an existing ".com" is read first, so a comment
+ * stored with one and served under 'off' loses it, and 'mix' decides afresh
+ * every time. A comment that does not contain the name, or writes it as the
+ * stem of a longer word ("purifytexting"), is returned unchanged for 'on'.
+ */
+export function withBrandCom(
+  comment: string,
+  product: string,
+  mode: BrandCom | undefined,
+  coin: () => number = Math.random
+): string {
+  const m = mode ?? 'off'
+  const words = productMatchWords(product)
+    .split(' ')
+    .map((w) => w.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
+    .join('[\\s._-]*')
+  // opening quote or hash, the name, an optional ".com", closing quote
+  const re = new RegExp('(["\'\u201C\u2018#]?)(' + words + ')(\\.com(?![a-z]))?(["\'\u201D\u2019]?)', 'i')
+  const hit = re.exec(comment)
+  if (!hit) return comment
+  const on = m === 'on' || (m === 'mix' && coin() < 0.5)
+  const [whole, open, name, dot, close] = hit
+  const after = comment.slice(hit.index + whole.length)
+  let out: string
+  if (on) {
+    // A longer word that merely starts with the name cannot take a ".com".
+    if (!dot && /^[a-z]/i.test(after)) return comment
+    out = productWords(product, false).toLowerCase() + '.com'
+  } else {
+    if (!dot) return comment
+    out = open + name + close
+  }
+  return comment.slice(0, hit.index) + out + after
 }
 
 export type Personal = 'personal' | 'balanced' | 'impersonal'
@@ -1104,6 +1155,7 @@ export const DEFAULT_COMMENT_STYLE: CommentStyle = {
   mix: [],
   linkAware: true,
   personal: 'balanced',
+  brandCom: 'off',
 }
 
 /**

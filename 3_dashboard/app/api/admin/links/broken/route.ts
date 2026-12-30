@@ -33,7 +33,8 @@ export const maxDuration = 60
 
 /** Stop fetching here, leaving room to write rows and respond. */
 const BUDGET_MS = 40_000
-const CONCURRENCY = 8
+// Two at a time: TikTok challenges a burst from one IP (see refresh-stats).
+const CONCURRENCY = 2
 /** Cap per request, so one batch cannot run unboundedly if the platform is fast. */
 const MAX_BATCH = 400
 /** Most links re-checked in one go from the modal. */

@@ -7,8 +7,10 @@ import {
   COMMENT_VOICES,
   isCommentVoice,
   isPersonal,
+  isBrandCom,
   normaliseMix,
   PERSONAL_LEVELS,
+  type BrandCom,
   productForms,
   productWords,
   TOP_LIST_BOUNDS,
@@ -246,6 +248,8 @@ export default function AdminProductComments({
   const [linkAware, setLinkAware] = useState(style.linkAware !== false)
   // How personal the comments sound (first person and a real detail, or neither).
   const [personal, setPersonal] = useState<Personal>(isPersonal(style.personal) ? style.personal : 'balanced')
+  // The name as "name.com" in served comments: off | on | mix.
+  const [brandCom, setBrandCom] = useState<BrandCom>(isBrandCom(style.brandCom) ? style.brandCom : 'off')
   // What the server currently holds, so an edited-but-unsaved box is visible.
   const [savedBand, setSavedBand] = useState({ min: wordMin, max: wordMax })
 
@@ -433,6 +437,7 @@ export default function AdminProductComments({
     mix?: MixFeature[]
     linkAware?: boolean
     personal?: Personal
+    brandCom?: BrandCom
   }) {
     setSavingStyle(true)
     setMsg('')
@@ -455,6 +460,7 @@ export default function AdminProductComments({
           mix: patch.mix ?? mix,
           linkAware: patch.linkAware ?? linkAware,
           personal: patch.personal ?? personal,
+          brandCom: patch.brandCom ?? brandCom,
         }),
       })
       const d = await res.json().catch(() => ({}))
@@ -472,6 +478,7 @@ export default function AdminProductComments({
       if (Array.isArray(d.mix)) setMix(normaliseMix(d.mix))
       if (typeof d.linkAware === 'boolean') setLinkAware(d.linkAware)
       if (isPersonal(d.personal)) setPersonal(d.personal)
+      if (isBrandCom(d.brandCom)) setBrandCom(d.brandCom)
       setMsg('Saved. It applies to the next regeneration.')
     } catch {
       setErr('Network error.')
@@ -1243,6 +1250,34 @@ export default function AdminProductComments({
             />
             First comment on a link: &quot;{splitPreview(product)}&quot;, then {product}
           </label>
+          <span
+            className="inline-flex items-center gap-1 rounded-lg border border-zinc-800 px-2 py-1 text-xs text-zinc-300"
+            title={
+              `How the name is written when a comment is served: "${product}" alone, "${product}.com" in every ` +
+              `comment, or about half each. Applies straight away to every comment served, without regenerating. ` +
+              `A domain is one word, so it replaces the split / quoted form in the comments that carry it.`
+            }
+          >
+            Name
+            {(['off', 'on', 'mix'] as const).map((m) => (
+              <button
+                key={m}
+                type="button"
+                disabled={savingStyle}
+                onClick={() => {
+                  setBrandCom(m)
+                  void commitStyle({ brandCom: m })
+                }}
+                className={`rounded-md border px-2 py-0.5 ${
+                  brandCom === m
+                    ? 'border-emerald-500/60 bg-emerald-500/15 text-emerald-100'
+                    : 'border-zinc-800 text-zinc-400 hover:text-zinc-200'
+                }`}
+              >
+                {m === 'off' ? product : m === 'on' ? `${product}.com` : 'both'}
+              </button>
+            ))}
+          </span>
           <span
             className="inline-flex items-center gap-1 rounded-lg border border-zinc-800 px-2 py-1 text-xs text-zinc-300"
             title={

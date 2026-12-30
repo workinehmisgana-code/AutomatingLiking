@@ -120,6 +120,36 @@ def _bw_route(route) -> None:
         pass
 
 
+def ua_kwargs() -> dict:
+    """The user agent to force on a launch - or none.
+
+    A stale "Chrome/124" typed here made Google show "This browser version is no longer
+    supported" in the profiles. With Google Chrome (BROWSER_CHANNEL "chrome") no UA is set:
+    it sends its own, which matches its client hints. With the bundled Chromium (the
+    Control Center lending an account profile) the UA carries that Chromium's REAL major
+    version, read from Playwright's browsers.json.
+    """
+    if BROWSER_CHANNEL:
+        return {}
+    major = 148  # only if browsers.json cannot be read
+    try:
+        import json as _json
+        import playwright as _pw
+
+        path = Path(_pw.__file__).resolve().parent / "driver" / "package" / "browsers.json"
+        for b in _json.loads(path.read_text(encoding="utf-8")).get("browsers", []):
+            if b.get("name") == "chromium":
+                major = int(str(b["browserVersion"]).split(".")[0])
+    except Exception:  # noqa: BLE001
+        pass
+    return {
+        "user_agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+            f"(KHTML, like Gecko) Chrome/{major}.0.0.0 Safari/537.36"
+        )
+    }
+
+
 def launch_extras() -> dict:
     """Extra launch settings for low-bandwidth mode.
 
@@ -602,11 +632,7 @@ def scrape_youtube_search(queries: list[str], min_videos: int, max_videos: int,
             ]),
             **launch_extras(),
             viewport={"width": VIEWPORT_WIDTH, "height": VIEWPORT_HEIGHT},
-            user_agent=(
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                "AppleWebKit/537.36 (KHTML, like Gecko) "
-                "Chrome/124.0.0.0 Safari/537.36"
-            ),
+            **ua_kwargs(),
             locale="en-US",
         )
         time.sleep(5)
@@ -849,11 +875,7 @@ def scrape_tiktok_search(queries: list[str], min_videos: int, max_videos: int, o
             ]),
             **launch_extras(),
             viewport={"width": VIEWPORT_WIDTH, "height": VIEWPORT_HEIGHT},
-            user_agent=(
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                "AppleWebKit/537.36 (KHTML, like Gecko) "
-                "Chrome/124.0.0.0 Safari/537.36"
-            ),
+            **ua_kwargs(),
             locale="en-US",
         )
         # Give Chrome time to finish loading the real profile and create its initial tabs.

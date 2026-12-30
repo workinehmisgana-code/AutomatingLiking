@@ -75,7 +75,7 @@ const BUDGET_MS = 40_000
 // a thrown-away one costs the whole channel.
 const CHANNEL_CONCURRENCY = 3
 /** Detail fetches per new video, in parallel within one channel. */
-const DETAIL_CONCURRENCY = 4
+const DETAIL_CONCURRENCY = 2
 const MAX_CHANNELS = 200
 
 export async function POST(req: NextRequest) {

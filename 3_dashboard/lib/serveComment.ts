@@ -15,7 +15,7 @@ import {
 } from './db'
 import { canonicaliseMention } from './commentGen'
 import { pickForLink } from './commentStyleSig'
-import { COMMENT_WORD_MIN, COMMENT_WORD_MAX, DEFAULT_TOP_LIST, DEFAULT_COMMENT_STYLE } from './config'
+import { COMMENT_WORD_MIN, COMMENT_WORD_MAX, DEFAULT_TOP_LIST, DEFAULT_COMMENT_STYLE, withBrandCom } from './config'
 import { getFreshCategoryComments, agreeLinesFor } from './commentGen'
 import { cached } from './poolCache'
 import { productsWithComments, getVoiceOrder, getCategoryComments } from './db'
@@ -220,10 +220,14 @@ export async function serveCommentReliably(
 async function nameForLink(comment: string, product: string, url: string): Promise<string> {
   const { style } = await getProductCommentSettings(product, { min: COMMENT_WORD_MIN, max: COMMENT_WORD_MAX })
     .catch(() => ({ style: DEFAULT_COMMENT_STYLE }))
-  if (style.linkAware === false) return comment
-  const counts = await getProductCountsForUrl(url).catch(() => null)
-  if (counts === null) return comment // unknown: leave the comment as written
-  return formNameForLink(comment, product, Object.values(counts).every((n) => !n))
+  let out = comment
+  if (style.linkAware !== false) {
+    const counts = await getProductCountsForUrl(url).catch(() => null)
+    // unknown counts: leave the comment as written
+    if (counts !== null) out = formNameForLink(comment, product, Object.values(counts).every((n) => !n))
+  }
+  // LAST, so a domain wins over the link-aware split/quoted form: "purifytext.com".
+  return withBrandCom(out, product, style.brandCom)
 }
 
 /** The comment with its name written for the first comment on a link

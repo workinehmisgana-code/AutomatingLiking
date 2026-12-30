@@ -1478,10 +1478,9 @@ def done_path(profile: str) -> Path:
 # path — verify.py, ad-hoc reads — working unchanged.
 DONE = done_path("default")
 
-UA = (
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-    "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
-)
+# The version comes from the installed Chromium (ua.py), not a number typed here: a frozen
+# "Chrome/124" makes Google show "This browser version is no longer supported".
+from ua import UA
 
 # Fallback only. The live set arrives from the dashboard alongside the links, so
 # a product switched off there stops being liked here without an edit.
@@ -1896,7 +1895,9 @@ def brand_forms() -> list[tuple[re.Pattern, str]]:
         for name, words in PRODUCT_WORDS.items():
             body = r"[\s._\-]*".join(re.escape(w) for w in words.split(" "))
             _BRAND_RES.append((
-                re.compile("[#\"\u201c\u2018]?" + body + "[\"\u201d\u2019]?", re.I),
+                # (?!\.com) leaves "purifytext.com" alone: a domain is a deliberate
+                # form (the dashboard's "name.com" setting), not a brand to spell out.
+                re.compile("[#\"\u201c\u2018]?" + body + r"(?!\.com(?![a-z]))" + "[\"\u201d\u2019]?", re.I),
                 words,
             ))
     return _BRAND_RES

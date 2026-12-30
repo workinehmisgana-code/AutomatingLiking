@@ -145,7 +145,7 @@ class Store:
     """Everything one phone owns: settings, activity log, daily stats, post queue, plan."""
 
     def __init__(self, root, name=""):
-        self.root, self.name = root, name
+        self.root, self.name, self.account = root, name, ""
         self.settings_path = os.path.join(root, "settings.json")
         self.stats_path = os.path.join(root, "stats.json")
         self.log_path = os.path.join(root, "activity.log")
@@ -284,16 +284,50 @@ def _write_registry(items):
         json.dump(items, f, indent=1)
 
 
-def add_phone(name, hw):
+def _handle(a):
+    """'@Maki.Does.AI ' -> 'maki.does.ai'"""
+    return re.sub(r"[^a-z0-9._]", "", str(a or "").lower())
+
+
+def add_phone(name, hw, account=""):
+    """Add one entry to the registry. An entry is one TikTok ACCOUNT on one phone: it has its
+    own settings, queue, schedule and log. A phone can hold several entries, one per account
+    (each named by its TikTok handle); the first needs no handle, any further one does."""
+    account = _handle(account)
     with _reg_lock:
         items = registry()
-        if any(p["hw"] == hw for p in items):
-            raise ValueError("that phone is already added")
+        same = [p for p in items if p["hw"] == hw]
+        if same and not account:
+            raise ValueError("that phone is already added; to add another TikTok account on it, give the account's @handle")
+        if account and any(_handle(p.get("account")) == account for p in same):
+            raise ValueError(f"@{account} is already added on that phone")
         n = 1 + max([int(p["id"][1:]) for p in items if p["id"][1:].isdigit()] or [0])
-        p = {"id": f"p{n}", "name": (name or f"Phone {n}").strip(), "hw": hw}
+        p = {"id": f"p{n}", "name": (name or (f"@{account}" if account else f"Phone {n}")).strip(), "hw": hw}
+        if account:
+            p["account"] = account
         items.append(p)
         _write_registry(items)
         return p
+
+
+def set_account(pid, account):
+    """Which TikTok account an entry drives ('' = whatever is signed in on the phone)."""
+    account = _handle(account)
+    with _reg_lock:
+        items = registry()
+        me = next((p for p in items if p["id"] == pid), None)
+        if me is None:
+            raise ValueError("no such entry")
+        if account and any(p["id"] != pid and p["hw"] == me["hw"] and _handle(p.get("account")) == account for p in items):
+            raise ValueError(f"@{account} is already added on that phone")
+        if account:
+            me["account"] = account
+        else:
+            me.pop("account", None)
+        _write_registry(items)
+        if pid in _stores:
+            _stores[pid].account = account
+        return me
 
 
 def rename_phone(pid, name):
@@ -319,6 +353,7 @@ def store_for(phone):
         st = _stores.get(phone["id"])
         if st is None:
             st = _stores[phone["id"]] = Store(os.path.join(PHONES_DIR, phone["id"]), phone["name"])
+        st.account = _handle(phone.get("account"))
         return st
 
 

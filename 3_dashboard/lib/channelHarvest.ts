@@ -126,7 +126,7 @@ export async function recordClassify(error: string, judged: number): Promise<voi
 /** Channel listings fetched at once. */
 const CHANNEL_CONCURRENCY = 4
 /** Detail fetches per new video, within one channel. */
-const DETAIL_CONCURRENCY = 4
+const DETAIL_CONCURRENCY = 2
 
 export interface HarvestResult {
   /** Channels above the score threshold, in rank order. */

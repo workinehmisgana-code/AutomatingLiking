@@ -62,6 +62,8 @@ export interface FetchedStat {
   // when the embed could not be read, so an unreadable link never overwrites a
   // known answer. Read from the same response as the counts — no extra request.
   isPhoto: boolean | null
+  /** Video length in seconds. Null for photo posts and anything unreadable. */
+  duration?: number | null
 }
 
 /**
@@ -187,34 +189,127 @@ export async function fetchInstagramStat(url: string, timeoutMs = 12000): Promis
   }
 }
 
-export async function fetchStat(url: string, timeoutMs = 12000): Promise<FetchedStat> {
-  if (instagramShortcode(url)) return fetchInstagramStat(url, timeoutMs)
-  const id = tiktokVideoId(url)
-  if (!id) return { url, hearts: null, views: null, isPhoto: null }
+// ── The video's own page: counts, kind and LENGTH ────────────────────────────
+//
+// https://www.tiktok.com/embed/v2/<id> used to carry the counts in a
+// __FRONTITY_CONNECT_STATE__ block. It no longer does (2026-12-30: a 40 KB page
+// with only a player shell — which is why link_stat stopped updating in
+// October). The video's own page does carry them, in
+// __UNIVERSAL_DATA_FOR_REHYDRATION__ → webapp.video-detail.itemInfo.itemStruct:
+//
+//   video.duration   length in SECONDS (exact; a photo post has none)
+//   imagePost        present on a photo-mode post
+//   stats            diggCount / playCount / commentCount / shareCount
+//
+// A removed or private post answers 200 with statusCode 10204 and no itemStruct,
+// and a bot challenge is a ~1.5 KB page with no state at all. Neither says
+// anything about the post's length, so both come back as nulls.
+const UNIVERSAL_RE =
+  /<script[^>]*id="__UNIVERSAL_DATA_FOR_REHYDRATION__"[^>]*>([\s\S]*?)<\/script>/
+
+export interface PageInfo {
+  hearts: number | null
+  views: number | null
+  isPhoto: boolean | null
+  /** Seconds; null for a photo post or an unreadable page. */
+  duration: number | null
+  /** TikTok answered "item doesn't exist" (10204): deleted, private or blocked. */
+  gone: boolean
+  /** The rest of what the verify list wants about a new link. */
+  account: string
+  title: string
+  bio: string
+  comments: number | null
+  shares: number | null
+  /** Seconds since epoch, or null. */
+  createdAt: number | null
+}
+
+/** The numbers in a video page's HTML, or null when the page has no state in it. */
+const EMPTY_PAGE: PageInfo = {
+  hearts: null, views: null, isPhoto: null, duration: null, gone: false,
+  account: '', title: '', bio: '', comments: null, shares: null, createdAt: null,
+}
+
+export function parseVideoPage(html: string): PageInfo | null {
+  const m = UNIVERSAL_RE.exec(html)
+  if (!m) return null
+  let scope: Record<string, unknown>
+  try {
+    scope = (JSON.parse(m[1]) as { __DEFAULT_SCOPE__?: Record<string, unknown> }).__DEFAULT_SCOPE__ ?? {}
+  } catch {
+    return null
+  }
+  const detail = (scope['webapp.video-detail'] ?? {}) as {
+    statusCode?: number
+    itemInfo?: { itemStruct?: Record<string, unknown> }
+  }
+  const item = detail.itemInfo?.itemStruct
+  if (!item) {
+    return { ...EMPTY_PAGE, gone: detail.statusCode === 10204 }
+  }
+  const video = (item.video ?? {}) as { duration?: unknown }
+  const stats = (item.stats ?? {}) as Record<string, unknown>
+  const num = (v: unknown): number | null => {
+    const n = typeof v === 'string' && /^\d+$/.test(v) ? Number(v) : v
+    return typeof n === 'number' && Number.isFinite(n) && n >= 0 ? n : null
+  }
+  const seconds = num(video.duration)
+  const photo = item.imagePost != null
+  const author = (item.author ?? {}) as Record<string, unknown>
+  const text = (v: unknown): string => (typeof v === 'string' ? v : '')
+  return {
+    account: text(author.uniqueId),
+    title: text(item.desc),
+    bio: text(author.signature),
+    comments: num(stats.commentCount),
+    shares: num(stats.shareCount),
+    createdAt: num(item.createTime),
+    hearts: num(stats.diggCount),
+    views: num(stats.playCount),
+    // Positive evidence either way, as isPhotoPost wants: images, or a length.
+    isPhoto: photo ? true : seconds !== null && seconds > 0 ? false : null,
+    duration: photo ? null : seconds !== null && seconds > 0 ? seconds : null,
+    gone: false,
+  }
+}
+
+// THE USER-AGENT MATTERS HERE. Node's TLS handshake is not Chrome's, and TikTok
+// compares the two: a UA claiming the full Chrome string (with "(KHTML, like
+// Gecko)") from a non-Chrome handshake is answered with a 1.5 KB challenge page,
+// while this plainer one is served the page (measured 2026-12-30, same video,
+// same IP: full string → challenge, this → 457 KB with the state). If the length
+// ever stops arriving, look at the response size first.
+const PAGE_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/148.0.0.0 Safari/537.36'
+
+/** Fetch one TikTok video page and read it. Null when it could not be read. */
+export async function fetchVideoPage(url: string, timeoutMs = 15000): Promise<PageInfo | null> {
+  const handle = url.match(/tiktok\.com\/(@[^/?#]+)\/(?:video|photo)\/(\d+)/i)
+  if (!handle) return null
   const ctl = new AbortController()
   const timer = setTimeout(() => ctl.abort(), timeoutMs)
   try {
-    const res = await fetch(`https://www.tiktok.com/embed/v2/${id}`, {
-      headers: { 'User-Agent': UA, 'Accept-Language': 'en-US,en;q=0.9' },
+    const res = await fetch(`https://www.tiktok.com/${handle[1]}/video/${handle[2]}`, {
+      headers: { 'User-Agent': PAGE_UA, 'Accept-Language': 'en-US,en;q=0.9' },
       signal: ctl.signal,
       cache: 'no-store',
     })
-    if (!res.ok) return { url, hearts: null, views: null, isPhoto: null }
-    const html = await res.text()
-    const m = STATE_RE.exec(html)
-    if (!m) return { url, hearts: null, views: null, isPhoto: null }
-    const state = JSON.parse(m[1]) as unknown
-    return {
-      url,
-      hearts: findNumber(state, 'diggCount'),
-      views: findNumber(state, 'playCount'),
-      isPhoto: isPhotoPost(state),
-    }
+    if (!res.ok) return null
+    return parseVideoPage(await res.text())
   } catch {
-    return { url, hearts: null, views: null, isPhoto: null }
+    return null
   } finally {
     clearTimeout(timer)
   }
+}
+
+export async function fetchStat(url: string, timeoutMs = 12000): Promise<FetchedStat> {
+  if (instagramShortcode(url)) return fetchInstagramStat(url, timeoutMs)
+  const none = { url, hearts: null, views: null, isPhoto: null, duration: null }
+  if (!tiktokVideoId(url)) return none
+  const p = await fetchVideoPage(url, timeoutMs)
+  if (!p) return none
+  return { url, hearts: p.hearts, views: p.views, isPhoto: p.isPhoto, duration: p.duration }
 }
 
 /**
@@ -311,8 +406,14 @@ export async function checkLiveness(url: string, timeoutMs = 12000): Promise<Liv
       return { url, state: 'unknown', reason: 'instagram embed had no post data' }
     }
 
-    const res = await fetch(`https://www.tiktok.com/embed/v2/${tt}`, {
-      headers: { 'User-Agent': UA, 'Accept-Language': 'en-US,en;q=0.9' },
+    // The video's own page (the embed no longer carries the post). Its three
+    // answers are the same three as before: the post is in it (alive), the page
+    // rendered and says the item does not exist (broken), or there is no readable
+    // state — a challenge page, a bad response — which says nothing (unknown).
+    const handle = url.match(/tiktok\.com\/(@[^/?#]+)\//i)?.[1]
+    if (!handle) return { url, state: 'unknown', reason: 'no handle in the link' }
+    const res = await fetch(`https://www.tiktok.com/${handle}/video/${tt}`, {
+      headers: { 'User-Agent': PAGE_UA, 'Accept-Language': 'en-US,en;q=0.9' },
       signal: ctl.signal,
       cache: 'no-store',
     })
@@ -320,31 +421,11 @@ export async function checkLiveness(url: string, timeoutMs = 12000): Promise<Liv
       return { url, state: 'broken', reason: `tiktok returned ${res.status}` }
     }
     if (!res.ok) return { url, state: 'unknown', reason: `tiktok returned ${res.status}` }
-    const html = await res.text()
-    const m = STATE_RE.exec(html)
-    // No state block at all means the page did not render for us — a challenge
-    // page or a bad response, not a missing post.
-    if (!m) return { url, state: 'unknown', reason: 'tiktok page did not render' }
-    let state: unknown
-    try {
-      state = JSON.parse(m[1])
-    } catch {
-      return { url, state: 'unknown', reason: 'tiktok state was not readable' }
-    }
-    const images = (findNode(state, 'imagePostInfo') as { displayImages?: unknown } | null)
-      ?.displayImages
-    if (Array.isArray(images) && images.length > 0) return { url, state: 'alive', reason: '' }
-    const video = findNode(state, 'video') as
-      | { urls?: unknown; videoMeta?: { duration?: unknown } }
-      | null
-      | undefined
-    const urls = Array.isArray(video?.urls) ? video.urls.length : 0
-    const duration = Number(video?.videoMeta?.duration ?? 0)
-    if (urls > 0 || (Number.isFinite(duration) && duration > 0)) {
-      return { url, state: 'alive', reason: '' }
-    }
-    // The page rendered and the post is not in it.
-    return { url, state: 'broken', reason: 'deleted, private or region-blocked' }
+    const page = parseVideoPage(await res.text())
+    if (!page) return { url, state: 'unknown', reason: 'tiktok page did not render' }
+    if (page.isPhoto === true || (page.duration ?? 0) > 0) return { url, state: 'alive', reason: '' }
+    if (page.gone) return { url, state: 'broken', reason: 'deleted, private or region-blocked' }
+    return { url, state: 'unknown', reason: 'tiktok page had no post and no verdict' }
   } catch (e) {
     const msg = String((e as Error)?.name === 'AbortError' ? 'timed out' : (e as Error)?.message)
     return { url, state: 'unknown', reason: msg.slice(0, 80) }
@@ -616,41 +697,21 @@ export async function fetchVideoDetail(
   url: string,
   timeoutMs = 15000
 ): Promise<VideoDetail | null> {
-  const id = tiktokVideoId(url)
-  if (!id) return null
-  const ctl = new AbortController()
-  const timer = setTimeout(() => ctl.abort(), timeoutMs)
-  try {
-    const res = await fetch(`https://www.tiktok.com/embed/v2/${id}`, {
-      headers: { 'User-Agent': UA, 'Accept-Language': 'en-US,en;q=0.9' },
-      signal: ctl.signal,
-      cache: 'no-store',
-    })
-    if (!res.ok) return null
-    const m = STATE_RE.exec(await res.text())
-    if (!m) return null
-    const state = JSON.parse(m[1]) as unknown
-    const created = findNumber(state, 'createTime')
-    const str = (key: string): string => {
-      const v = findString(state, key)
-      return typeof v === 'string' ? v : ''
-    }
-    return {
-      url,
-      account: str('uniqueId'),
-      title: str('text'),
-      bio: str('signature'),
-      hearts: findNumber(state, 'diggCount'),
-      views: findNumber(state, 'playCount'),
-      comments: findNumber(state, 'commentCount'),
-      shares: findNumber(state, 'shareCount'),
-      // createTime is seconds since epoch; the verify table stores a date string.
-      postedDate: created ? new Date(created * 1000).toISOString().slice(0, 10) : '',
-    }
-  } catch {
-    return null
-  } finally {
-    clearTimeout(timer)
+  const p = await fetchVideoPage(url, timeoutMs)
+  // A removed or unreadable post has nothing to list; the caller already treats
+  // null as "skip this one".
+  if (!p || p.gone || (p.isPhoto === null && p.hearts === null && !p.account)) return null
+  return {
+    url,
+    account: p.account,
+    title: p.title,
+    bio: p.bio,
+    hearts: p.hearts,
+    views: p.views,
+    comments: p.comments,
+    shares: p.shares,
+    // createTime is seconds since epoch; the verify table stores a date string.
+    postedDate: p.createdAt ? new Date(p.createdAt * 1000).toISOString().slice(0, 10) : '',
   }
 }
 

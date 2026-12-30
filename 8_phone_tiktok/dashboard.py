@@ -14,6 +14,7 @@ import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs, unquote
 
+import accounts
 import adb
 import scheduler
 import store
@@ -51,7 +52,8 @@ def summary(w):
     cfg = st.load()
     job = w.job
     return {
-        "id": w.phone["id"], "name": w.phone["name"], "hw": w.hw,
+        "id": w.phone["id"], "name": w.phone["name"], "hw": w.hw, "account": w.phone.get("account", ""),
+        "waiting_for_phone": bool(w.phone_busy()),
         "device": w.device_status(),
         "job": dict(job, elapsed=int(time.time() - job["started"])) if job else None,
         "last": w.last,
@@ -64,8 +66,11 @@ def summary(w):
 
 
 def detected():
-    reg = {p["hw"]: p["id"] for p in store.registry()}
-    return [dict(p, registered=reg.get(p["hw"])) for p in adb.phone_list(max_age=4)]
+    reg = {}
+    for p in store.registry():
+        reg.setdefault(p["hw"], []).append(p["id"])
+    return [dict(p, registered=(reg.get(p["hw"]) or [None])[0], entries=reg.get(p["hw"], []))
+            for p in adb.phone_list(max_age=4)]
 
 
 def state(w, seq):
@@ -149,14 +154,44 @@ class H(BaseHTTPRequestHandler):
                     return self._send(400, {"error": "pick a detected phone"})
                 if not os.path.exists(store.REGISTRY):
                     store.migrate_single_phone(hw)  # adopt the pre-multi-phone data as the first phone
-                if any(p["hw"] == hw for p in store.registry()):
-                    p = next(p for p in store.registry() if p["hw"] == hw)
+                account = str(body.get("account", "")).strip()
+                same = [p for p in store.registry() if p["hw"] == hw]
+                if same and not account:
+                    p = same[0]
                     if body.get("name", "").strip():
                         store.rename_phone(p["id"], body["name"])
                 else:
-                    p = store.add_phone(body.get("name", ""), hw)
+                    try:
+                        p = store.add_phone(body.get("name", ""), hw, account)
+                    except ValueError as e:
+                        return self._send(400, {"error": str(e)})
                 load_workers()
                 return self._send(200, {"ok": True, "id": p["id"]})
+            if u.path == "/api/phones/account":
+                try:
+                    p = store.set_account(body["id"], body.get("account", ""))
+                except ValueError as e:
+                    return self._send(400, {"error": str(e)})
+                with _wlock:
+                    w = workers.get(body["id"])
+                    if w:
+                        w.phone["account"] = p.get("account", "")
+                return self._send(200, {"ok": True, "account": p.get("account", "")})
+            if u.path == "/api/phones/accounts":
+                # Which TikTok accounts are signed in on this phone: opens TikTok's Switch
+                # account list. Takes the phone's lock, so it cannot collide with a job.
+                hw = str(body.get("hw", "")).strip()
+                lock = scheduler.hw_lock(hw)
+                if not lock.acquire(blocking=False):
+                    return self._send(409, {"error": "the phone is busy with a job; try again when it is idle"})
+                try:
+                    cfg = store.clean({})
+                    found = accounts.list_accounts(adb.Device(hw=hw), cfg)
+                except Exception as e:
+                    return self._send(500, {"error": str(e)})
+                finally:
+                    lock.release()
+                return self._send(200, {"ok": True, "accounts": found})
             if u.path == "/api/phones/rename":
                 store.rename_phone(body["id"], body.get("name", ""))
                 with _wlock:

@@ -24,7 +24,10 @@ export const maxDuration = 60
 
 /** Stop fetching here and return, leaving room to write rows and respond. */
 const BUDGET_MS = 40_000
-const CONCURRENCY = 8
+// Two at a time, not eight: TikTok answers a burst from one IP with a challenge page
+// (no counts, no length) for about a minute. ~1 request a second was measured
+// clean over 45 links; 8 at once was blocked after the first ~20.
+const CONCURRENCY = 2
 /** Cap per request, so one batch can't run unboundedly if TikTok is fast. */
 const MAX_BATCH = 600
 
@@ -119,7 +122,9 @@ export async function POST(req: NextRequest) {
   // Those rows are not written, so the stored value stays whatever it was.
   // isPhoto counts as a result on its own: a photo post with 0 likes and 0 views
   // still tells us what kind of post it is.
-  const ok = stats.filter((s) => s.hearts !== null || s.views !== null || s.isPhoto !== null)
+  const ok = stats.filter(
+    (s) => s.hearts !== null || s.views !== null || s.isPhoto !== null || (s.duration ?? null) !== null
+  )
   let updated = 0
   try {
     updated = await saveLinkStats(ok)
