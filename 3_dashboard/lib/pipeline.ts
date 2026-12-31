@@ -48,6 +48,7 @@ import { scanLink } from './commentScan'
 import { categorizeSome } from './categorise'
 import { reclusterPool } from './recluster'
 import { releaseLock, takeLock } from './poolLock'
+import { getServedCheck } from './servedCheck'
 
 export const STAGES = ['idle', 'harvest', 'extract', 'categorise', 'recluster'] as const
 export type Stage = (typeof STAGES)[number]
@@ -75,6 +76,7 @@ const EXTRACT_CURSOR_KEY = 'pipeline_extract_cursor'
 // minute before the check would otherwise be read before its comment is up,
 // and stored as carrying none of ours.
 // Short windows: a click is read about SERVED_LAG + (up to) this many minutes later.
+// These two are the DEFAULTS; the live values are the admin's (lib/servedCheck).
 export const SERVED_CHECK_MINUTES = 3
 export const SERVED_LAG_MINUTES = 10
 const SERVED_FROM_KEY = 'pipeline_served_from'
@@ -292,13 +294,14 @@ export async function tick(deadline: number): Promise<TickResult> {
  */
 async function servedCheckTick(deadline: number, t0: number): Promise<TickResult | null> {
   const now = Date.now()
+  const timing = await getServedCheck()
   let running = (await getAppState(SERVED_RUNNING_KEY).catch(() => null)) === '1'
   if (!running) {
     const prevTo = Number(await getAppState(SERVED_TO_KEY).catch(() => null))
-    const to = now - SERVED_LAG_MINUTES * 60_000
+    const to = now - timing.lagMin * 60_000
     // First check ever: start one window back.
-    const from = Number.isFinite(prevTo) && prevTo > 0 ? prevTo : to - SERVED_CHECK_MINUTES * 60_000
-    if (to - from < SERVED_CHECK_MINUTES * 60_000) return null
+    const from = Number.isFinite(prevTo) && prevTo > 0 ? prevTo : to - timing.everyMin * 60_000
+    if (to - from < timing.everyMin * 60_000) return null
     await setAppState(SERVED_FROM_KEY, String(from)).catch(() => {})
     await setAppState(SERVED_TO_KEY, String(to)).catch(() => {})
     await setAppState(EXTRACT_CURSOR_KEY, '0').catch(() => {})
@@ -318,7 +321,7 @@ async function servedCheckTick(deadline: number, t0: number): Promise<TickResult
     stage: 'extract',
     nextStage: stage,
     done: r.done,
-    detail: { check: `served links, every ${SERVED_CHECK_MINUTES} min`, ...r.detail },
+    detail: { check: `served links, every ${timing.everyMin} min`, ...r.detail },
     ms: Date.now() - t0,
     at: new Date().toISOString(),
   }

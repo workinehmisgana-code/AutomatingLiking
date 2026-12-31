@@ -19,12 +19,37 @@ class Stop(Exception):
     pass
 
 
+def leave_app(dev, cfg, log=print):
+    """What happens to TikTok when a job is over, per Settings -> Phone -> After a job:
+    open = leave it on screen, home = press Home (it keeps running in the background),
+    close = close it completely (and go Home). Never raises: a phone that has gone away
+    cannot be told anything, and the job's own result matters more than this."""
+    mode = cfg.get("device", {}).get("after_job", "home")
+    if mode == "open":
+        return
+    try:
+        want = cfg.get("device", {}).get("package", "auto")
+        pkg = want if want != "auto" else next((p for p in PACKAGES if dev.has_package(p)), None)
+        if mode == "close" and pkg:
+            dev.sh("am", "force-stop", pkg)
+        dev.key("KEYCODE_HOME")
+        log("TikTok closed, phone on the home screen" if mode == "close" else "pressed Home, TikTok left in the background")
+    except Exception as e:
+        log(f"could not leave TikTok ({e})")
+
+
 class Session:
     def __init__(self, dev, cfg, log=print, rec=lambda kind, n=1: None, stop=lambda: False):
         self.dev, self.cfg, self.b = dev, cfg, cfg["browse"]
         self.log, self.rec, self.stopped = log, rec, stop
         self.pkg = None
         self.lengths, self.last_length = [], None
+        # THIS SESSION'S CHARACTER. Nobody scrolls at the same speed every time: one session is
+        # quick and restless, the next slow and absorbed. `pace` scales how long videos are
+        # watched (below 1 = quick), and `watch_score` says how much the LAST video held us.
+        self.pace = max(0.65, min(1.5, random.lognormvariate(0, 0.25)))
+        self.watch_score = 1.0
+        self.t_start, self.t_len = time.time(), 0.0
         self.n = dict(videos=0, likes=0, saves=0, follows=0, comments=0, profiles=0, searches=0, errors=0)
 
     # ---- helpers -----------------------------------------------------
@@ -187,7 +212,7 @@ class Session:
         d = self.dev
         row = d.w * 4
         _, out, _ = adb.raw("exec-out", f"screencap | dd bs={row} skip={int(d.h * .30)} count={int(d.h * .15)} 2>/dev/null",
-                            serial=d.serial, binary=True, timeout=20)
+                            serial=d.serial, binary=True, timeout=20, patience=d.patience)
         # Average colour of a 12 x 6 grid, not the pixels themselves: the same moment
         # sampled 0.25s apart still looks alike, which exact pixels would not.
         rows = len(out) // row
@@ -209,6 +234,20 @@ class Session:
         n = min(len(a), len(b))
         return sum(abs(a[i] - b[i]) for i in range(n)) / n if n else 99.0
 
+    def _slow(self, err):
+        """True when a screen grab merely TIMED OUT (a slow Wi-Fi link) rather than the phone
+        being gone. Measuring the video's length is optional, so a slow grab just means this
+        video's length is unknown: it must not count as an error or restart TikTok. After two
+        in a row the rest of the session stops measuring, since every grab would cost 20 s."""
+        if "did not answer" not in str(err):
+            return False
+        self.slow_grabs = getattr(self, "slow_grabs", 0) + 1
+        if self.slow_grabs >= 2 and self.b.get("measure_length", True):
+            self.b["measure_length"] = False
+            self.log("screen grabs are too slow over this connection (use a USB cable or a stronger "
+                     "Wi-Fi): not measuring video lengths for the rest of this session")
+        return True
+
     def measure_length(self, until):
         """TikTok loops a video when it ends, so the time from one frame until the same frame
         comes round again is the length. Polls frames until `until` seconds have passed (and
@@ -226,7 +265,10 @@ class Session:
                 a = time.time()
                 f = self._strip()
                 now = (a + time.time()) / 2
-            except adb.PhoneGone:
+                self.slow_grabs = 0
+            except adb.PhoneGone as e:
+                if self._slow(e):
+                    break
                 raise
             except Exception:
                 break
@@ -248,7 +290,9 @@ class Session:
                         a = time.time()
                         g = self._strip()
                         n2 = (a + time.time()) / 2
-                    except adb.PhoneGone:
+                    except adb.PhoneGone as e:
+                        if self._slow(e):
+                            break
                         raise
                     except Exception:
                         break
@@ -262,7 +306,18 @@ class Session:
         return length, time.time() - t0
 
     def watch(self):
-        t = self.dwell(self.b["watch_seconds"])
+        b = self.b
+        self.watch_score = 1.0
+        # A video that does not grab you is gone in a second or two.
+        if H.chance(b.get("p_quick_skip", 0.0)):
+            t = random.uniform(0.8, 2.6)
+            self.sleep(t)
+            self.count("videos")
+            self.last_length, self.watch_score = None, 0.0
+            self.log(f"watched video #{self.n['videos']} for {t:.0f}s - not interested, scrolled on")
+            return
+        lo, hi = b["watch_seconds"]
+        t = self.dwell([max(0.4, lo * self.pace), max(0.5, hi * self.pace)])
         length = None
         if self.b.get("measure_length", True):
             # Watch up to the planned time, and keep going (to the cap) if the loop has not
@@ -274,6 +329,12 @@ class Session:
             t = spent if length is not None else max(t, spent)
         self.count("videos")
         self.last_length = length
+        # How much it held us: a short video watched to the end (or round again) counts for
+        # most; with no length known (a long video, or too still to tell) it is how long we stayed.
+        if length is not None:
+            self.watch_score = 1.35 if length <= 15 else 1.0
+        else:
+            self.watch_score = max(0.3, min(1.0, t / 20))
         if length is not None:
             self.lengths.append(length)
             self.log(f"watched video #{self.n['videos']} for {t:.0f}s - it is {length:.1f}s long")
@@ -294,9 +355,33 @@ class Session:
                     return True
         return False
 
+    def like_chance(self):
+        """The chance to like THIS video: the base chance, shaped by how long it held us, by
+        how far into the session we are (people tire), and by whether it is about something
+        this account is interested in."""
+        b = self.b
+        p = b["p_like"] * self.watch_score
+        if self.t_len:
+            done = (time.time() - self.t_start) / self.t_len
+            if done > 0.6:
+                p *= max(0.5, 1.0 - (done - 0.6) * 1.2)  # likes tail off as the session wears on
+        if p > 0 and b.get("interests"):
+            p *= 2.5 if self.relevant() else 0.6
+        return min(1.0, p)
+
+    def relevant(self):
+        """Does what is on screen (caption, hashtags, creator) mention one of the interests?"""
+        try:
+            text = " ".join((n["text"] + " " + n["desc"]).lower() for n in self.dev.ui())
+        except adb.PhoneGone:
+            raise
+        except Exception:
+            return False
+        return any(k in text for k in self.b["interests"])
+
     def maybe_like(self):
         b = self.b
-        if self.n["likes"] >= b["max_likes"] or not H.chance(b["p_like"]):
+        if self.n["likes"] >= b["max_likes"] or not H.chance(self.like_chance()):
             return
         d = self.dev
         if self.already_liked():
@@ -382,9 +467,11 @@ class Session:
 
     def search(self):
         b, d = self.b, self.dev
-        if not b["search_queries"]:
+        if not b["search_queries"] and not b.get("interests"):
             return False
-        q = random.choice(b["search_queries"])
+        q = random.choice(b["search_queries"] or b["interests"])
+        if b.get("interests") and H.chance(0.7):
+            q = random.choice(b["interests"])  # an account searches for what it is about
         n = self.find(desc="search", region=(.6, 0, 0, .18))
         self.log(f"searching '{q}'")
         if n:
@@ -393,7 +480,7 @@ class Session:
             d.tap(H.jitter(d.w * .925, d.w * .015), H.jitter(d.h * .063, d.h * .006))
         self.count("searches")
         self.pause(1.5, 2.5)
-        d.text(q)
+        H.type_text(d, q, stop=self.stopped)
         self.pause(0.6, 1.4)
         d.key("KEYCODE_ENTER")
         self.pause(3, 5)
@@ -436,6 +523,55 @@ class Session:
             self.pause(1.5, 3)
         return True
 
+    def _tab(self, name):
+        """Tap one of the bottom-bar tabs by its label."""
+        n = self.find(desc=name, region=(0, .88, 0, 1), exact=True)
+        if not n:
+            return False
+        H.tap_in(self.dev, n)
+        return True
+
+    def back_to_feed(self):
+        if self._tab("Home"):
+            self.pause(1.2, 2.2)
+        if not self.on_feed():
+            self.to_feed()
+
+    def visit_inbox(self):
+        """Glance at the Inbox, the way anyone checks their notifications."""
+        if not self._tab("Inbox"):
+            return False
+        self.log("checking the Inbox")
+        self.pause(2, 4)
+        self.dwell([4, 12])
+        if H.chance(0.4):
+            H.swipe_up(self.dev, 0.5)
+            self.dwell([2, 6])
+        self.back_to_feed()
+        return True
+
+    def visit_discover(self):
+        """Look around Discover for a bit, without opening anything."""
+        if not self._tab("Discover"):
+            return False
+        self.log("looking at Discover")
+        self.pause(2, 4)
+        self.dwell([5, 14])
+        for _ in range(random.randint(0, 2)):
+            H.swipe_up(self.dev, 0.6)
+            self.dwell([2, 6])
+        self.back_to_feed()
+        return True
+
+    def put_phone_down(self):
+        """Something else takes the attention: Home, a minute or so away, then back."""
+        t = random.uniform(15, 85)
+        self.log(f"put the phone down for {t:.0f}s")
+        self.dev.key("KEYCODE_HOME")
+        self.sleep(t)
+        self.ensure_foreground(force=True)
+        return True
+
     # ---- loop --------------------------------------------------------
     def step(self):
         b = self.b
@@ -446,7 +582,9 @@ class Session:
         self.maybe_follow()
         r, acc = random.random(), 0.0
         for p, fn in ((b["p_search"], self.search), (b["p_profile"], self.visit_profile),
-                      (b["p_comments"], self.open_comments), (b["p_switch_tab"], self.switch_tab)):
+                      (b["p_comments"], self.open_comments), (b["p_switch_tab"], self.switch_tab),
+                      (b["p_inbox"], self.visit_inbox), (b["p_discover"], self.visit_discover),
+                      (b["p_leave_app"], self.put_phone_down)):
             acc += p
             if r < acc:
                 fn()
@@ -455,8 +593,13 @@ class Session:
 
     def run(self, minutes):
         self.start()
+        if H.chance(self.b.get("p_cut_short", 0.0)):  # something came up: the session ends early
+            minutes *= random.uniform(0.4, 0.85)
+            self.log("(this session will end a bit early)")
+        self.t_start, self.t_len = time.time(), minutes * 60
         end = time.time() + minutes * 60
-        self.log(f"browsing session: about {minutes:g} min")
+        self.log(f"browsing session: about {minutes:g} min, "
+                 f"{'quick' if self.pace < 0.85 else 'slow' if self.pace > 1.2 else 'normal'} pace")
         try:
             while time.time() < end and not self.stopped():
                 if self.b["max_videos"] and self.n["videos"] >= self.b["max_videos"]:

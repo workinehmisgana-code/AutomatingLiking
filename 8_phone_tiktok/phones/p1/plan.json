@@ -4,60 +4,46 @@
   {
    "id": "browse-0",
    "kind": "browse",
-   "sig": "browse|08:00|11:00|[10, 20]",
+   "sig": "browse|08:00|11:00|[25, 40]",
    "window": [
     "08:00",
     "11:00"
    ],
-   "at": "2026-12-30T08:01:13",
+   "at": "2026-12-30T08:06:18",
    "end": "2026-12-30T11:00:00",
-   "status": "pending",
+   "status": "missed",
    "tries": 0,
-   "note": "",
-   "minutes": 17
-  },
-  {
-   "id": "post-0",
-   "kind": "post",
-   "sig": "post|09:00|12:00|",
-   "window": [
-    "09:00",
-    "12:00"
-   ],
-   "at": "2026-12-30T11:07:38",
-   "end": "2026-12-30T12:00:00",
-   "status": "pending",
-   "tries": 0,
-   "note": ""
+   "note": "window passed while the app wasn't running or the phone was busy",
+   "minutes": 39
   },
   {
    "id": "browse-1",
    "kind": "browse",
-   "sig": "browse|13:00|15:00|[10, 20]",
+   "sig": "browse|13:00|15:00|[10, 40]",
    "window": [
     "13:00",
     "15:00"
    ],
-   "at": "2026-12-30T14:00:31",
+   "at": "2026-12-30T15:12:27",
    "end": "2026-12-30T15:00:00",
-   "status": "pending",
-   "tries": 0,
-   "note": "",
+   "status": "failed",
+   "tries": 3,
+   "note": "phone R83L5075VDV is not connected",
    "minutes": 16
   },
   {
-   "id": "post-1",
+   "id": "post-0",
    "kind": "post",
-   "sig": "post|18:00|21:00|",
+   "sig": "post|15:36|15:45|",
    "window": [
-    "18:00",
-    "21:00"
+    "15:36",
+    "15:45"
    ],
-   "at": "2026-12-30T20:41:52",
-   "end": "2026-12-30T21:00:00",
-   "status": "pending",
-   "tries": 0,
-   "note": ""
+   "at": "2026-12-30T15:53:24",
+   "end": "2026-12-30T15:45:00",
+   "status": "failed",
+   "tries": 3,
+   "note": "phone R83L5075VDV is not connected"
   },
   {
    "id": "browse-2",
@@ -67,12 +53,26 @@
     "19:00",
     "22:00"
    ],
-   "at": "2026-12-30T20:47:30",
+   "at": "2026-12-30T19:13:34",
    "end": "2026-12-30T22:00:00",
    "status": "pending",
    "tries": 0,
    "note": "",
-   "minutes": 28
+   "minutes": 26
+  },
+  {
+   "id": "post-1",
+   "kind": "post",
+   "sig": "post|18:00|21:00|",
+   "window": [
+    "18:00",
+    "21:00"
+   ],
+   "at": "2026-12-30T20:33:58",
+   "end": "2026-12-30T21:00:00",
+   "status": "skipped",
+   "tries": 0,
+   "note": "skipped from the dashboard"
   }
  ]
 }

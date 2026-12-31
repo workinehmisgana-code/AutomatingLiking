@@ -3910,7 +3910,89 @@ export async function setOurRatioRetirePct(v: unknown, genre?: string): Promise<
 export interface RatioRule {
   pct: number
   min: number
+  /**
+   * SIZE TIERS. When present they replace the single pct/min: the share needed
+   * to retire a link depends on how many comments it has, so a bigger section
+   * retires at a smaller share of ours. `pct` / `min` above then only say
+   * whether the rule is on (pct = the largest tier's share) and the first
+   * tier's minimum, for the places that read just those.
+   */
+  steps?: RatioStep[]
 }
+
+/** One tier: links with up to `upTo` comments (null = any number above the last) retire at `pct` % AND `min` of ours. */
+export interface RatioStep {
+  upTo: number | null
+  pct: number
+  min: number
+}
+
+/** A clean, ordered tier list from anything stored or sent; [] when there is none. */
+export function normaliseRatioSteps(v: unknown): RatioStep[] {
+  if (!Array.isArray(v)) return []
+  const rows: RatioStep[] = []
+  for (const r of v) {
+    if (!r || typeof r !== 'object') continue
+    const o = r as Record<string, unknown>
+    const up = o.upTo === null || o.upTo === '' || o.upTo === undefined ? null : Math.round(Number(o.upTo))
+    if (up !== null && !(Number.isFinite(up) && up >= 1)) continue
+    const mn = Math.round(Number(o.min))
+    rows.push({
+      upTo: up === null ? null : Math.min(10_000_000, up),
+      pct: clampOurRatioPct(o.pct),
+      min: Number.isFinite(mn) && mn > 0 ? Math.min(1_000_000, mn) : 0,
+    })
+  }
+  const bounded = rows.filter((r) => r.upTo !== null).sort((a, b) => (a.upTo as number) - (b.upTo as number))
+  const seen = new Set<number>()
+  const out = bounded.filter((r) => (seen.has(r.upTo as number) ? false : (seen.add(r.upTo as number), true)))
+  const open = rows.filter((r) => r.upTo === null).pop()
+  if (open) out.push(open)
+  return out
+}
+
+function rulePctOf(steps: RatioStep[]): number {
+  return steps.reduce((m, s) => Math.max(m, s.pct), 0)
+}
+
+async function readRatioSteps(genre?: string): Promise<RatioStep[] | null> {
+  const raw = await getAppState(genre ? `our_ratio_retire_steps:${genre}` : 'our_ratio_retire_steps').catch(() => null)
+  if (!raw) return null
+  try {
+    const s = normaliseRatioSteps(JSON.parse(raw))
+    return s.length ? s : null
+  } catch {
+    return null
+  }
+}
+
+/** Save the tiers (an empty list removes them, so the single percentage applies again). */
+export async function setOurRatioSteps(v: unknown, genre?: string): Promise<RatioStep[]> {
+  const steps = normaliseRatioSteps(v)
+  const key = genre ? `our_ratio_retire_steps:${genre}` : 'our_ratio_retire_steps'
+  if (steps.length === 0) await pool.query('DELETE FROM app_kv WHERE key = $1', [key])
+  else await setAppState(key, JSON.stringify(steps))
+  invalidate('ourRatioRetired:')
+  return steps
+}
+
+/** The SQL condition (on link_comment_scan `s` and the pending-served join `p`) for one rule. Numbers only are inlined. */
+function ratioSql(pct: number, min: number, steps?: RatioStep[]): string {
+  const ours = '(s.our_count + COALESCE(p.n, 0))'
+  const cnt = '(GREATEST(COALESCE(s.total_count, 0), s.read_count, s.our_count, 1) + COALESCE(p.n, 0))'
+  const cond = (pc: number, mn: number) =>
+    pc > 0 ? `(${ours} * 100.0 >= ${Number(pc)} * ${cnt} AND ${ours} >= ${Math.round(Number(mn)) || 0})` : 'FALSE'
+  if (!steps || steps.length === 0) return `${ours} > 0 AND ${cond(pct, min)}`
+  const whens = steps
+    .filter((x) => x.upTo !== null)
+    .map((x) => `WHEN ${cnt} <= ${Math.round(Number(x.upTo))} THEN ${cond(x.pct, x.min)}`)
+  const last = steps[steps.length - 1]
+  if (whens.length === 0) return `${ours} > 0 AND ${cond(last.pct, last.min)}`
+  return `${ours} > 0 AND CASE ${whens.join(' ')} ELSE ${cond(last.pct, last.min)} END`
+}
+
+const ruleKey = (r: { pct: number; min: number; steps?: RatioStep[] }) =>
+  r.steps?.length ? `S${JSON.stringify(r.steps)}` : `${r.pct}:${r.min}`
 
 /**
  * The ratio rule as each genre sees it. A genre that has saved its own percentage and/or
@@ -3920,17 +4002,29 @@ export interface RatioRule {
 export function getOurRatioRules(): Promise<{
   shared: RatioRule
   byGenre: Record<string, RatioRule>
-  own: Record<string, { pct: boolean; min: boolean }>
+  own: Record<string, { pct: boolean; min: boolean; steps?: boolean }>
 }> {
   return cached('ourRatioRetired:rules', TTL.scan, async () => {
     const shared: RatioRule = { pct: await getOurRatioRetirePct().catch(() => 0), min: await getOurRatioMinComments().catch(() => 0) }
+    const sharedSteps = await readRatioSteps()
+    if (sharedSteps) {
+      shared.steps = sharedSteps
+      shared.pct = rulePctOf(sharedSteps)
+      shared.min = sharedSteps[0].min
+    }
     const byGenre: Record<string, RatioRule> = {}
-    const own: Record<string, { pct: boolean; min: boolean }> = {}
+    const own: Record<string, { pct: boolean; min: boolean; steps?: boolean }> = {}
     for (const g of GENRES) {
       const [p, m] = await Promise.all([
         getAppState(`our_ratio_retire_pct:${g}`).catch(() => null),
         getAppState(`our_ratio_retire_min_comments:${g}`).catch(() => null),
       ])
+      const gs = await readRatioSteps(g)
+      if (gs) {
+        byGenre[g] = { pct: rulePctOf(gs), min: gs[0].min, steps: gs }
+        own[g] = { pct: p != null, min: m != null, steps: true }
+        continue
+      }
       if (p == null && m == null) continue
       const mn = Math.round(Number(m))
       byGenre[g] = {
@@ -3944,7 +4038,7 @@ export function getOurRatioRules(): Promise<{
 }
 
 /** The rule one genre is held to, and which parts are its own. */
-export async function getOurRatioRuleFor(genre: string): Promise<RatioRule & { own: { pct: boolean; min: boolean } }> {
+export async function getOurRatioRuleFor(genre: string): Promise<RatioRule & { own: { pct: boolean; min: boolean; steps?: boolean } }> {
   const { shared, byGenre, own } = await getOurRatioRules()
   return { ...(byGenre[genre] ?? shared), own: own[genre] ?? { pct: false, min: false } }
 }
@@ -3952,7 +4046,7 @@ export async function getOurRatioRuleFor(genre: string): Promise<RatioRule & { o
 /** Drop a genre's own ratio rule so it follows the shared one again. */
 export async function resetOurRatioRule(genre: string): Promise<void> {
   await pool.query('DELETE FROM app_kv WHERE key = ANY($1::text[])', [
-    [`our_ratio_retire_pct:${genre}`, `our_ratio_retire_min_comments:${genre}`],
+    [`our_ratio_retire_pct:${genre}`, `our_ratio_retire_min_comments:${genre}`, `our_ratio_retire_steps:${genre}`],
   ])
   invalidate('ourRatioRetired:')
 }
@@ -4000,19 +4094,15 @@ const PENDING_SERVED_SQL = `(
    GROUP BY c.url
 ) p`
 
-export async function getOurRatioRetiredUrls(pct: number, minComments?: number): Promise<string[]> {
+export async function getOurRatioRetiredUrls(pct: number, minComments?: number, steps?: RatioStep[]): Promise<string[]> {
   if (!(pct > 0)) return []
   const min = minComments ?? (await getOurRatioMinComments().catch(() => 0))
-  return cached(`ourRatioRetired:${pct}:${min}`, TTL.scan, async () => {
+  return cached(`ourRatioRetired:${ruleKey({ pct, min, steps })}`, TTL.scan, async () => {
     await ensureClickedTable()
     const { rows } = await pool.query<{ url: string }>(
       `SELECT s.url FROM link_comment_scan s
          LEFT JOIN ${PENDING_SERVED_SQL} ON p.url = s.url
-        WHERE s.our_count + COALESCE(p.n, 0) > 0
-          AND (s.our_count + COALESCE(p.n, 0)) * 100.0
-              >= $1 * (GREATEST(COALESCE(s.total_count, 0), s.read_count, s.our_count, 1) + COALESCE(p.n, 0))
-          AND s.our_count + COALESCE(p.n, 0) >= $2`,
-      [pct, min]
+        WHERE ${ratioSql(pct, min, steps)}`
     )
     return rows.map((r) => r.url)
   })
@@ -4027,10 +4117,10 @@ export async function ratioRetiredHits(): Promise<{ has(url: string, genre: stri
   const { shared, byGenre } = await getOurRatioRules()
   // One set per distinct (percentage, minimum): a genre on the shared rule shares its set.
   const sets = new Map<string, Set<string>>()
-  const keyOf = (r: RatioRule) => `${r.pct}:${r.min}`
+  const keyOf = (r: RatioRule) => ruleKey(r)
   for (const r of [shared, ...Object.values(byGenre)]) {
     if (r.pct > 0 && !sets.has(keyOf(r))) {
-      sets.set(keyOf(r), new Set(await getOurRatioRetiredUrls(r.pct, r.min).catch(() => [] as string[])))
+      sets.set(keyOf(r), new Set(await getOurRatioRetiredUrls(r.pct, r.min, r.steps).catch(() => [] as string[])))
     }
   }
   if (sets.size === 0) return null
@@ -4226,7 +4316,7 @@ export async function reviveSetFor(
   // OUR COMMENTS STILL RETIRE IT: a revived link that the product's own
   // comments now crowd stays retired, so this never undoes the ratio rule.
   const ratio = await getOurRatioRuleFor(genre).catch(() => ({ pct: 0, min: 0 }))
-  const crowded = new Set(ratio.pct > 0 ? await getOurRatioRetiredUrls(ratio.pct, ratio.min).catch(() => [] as string[]) : [])
+  const crowded = new Set(ratio.pct > 0 ? await getOurRatioRetiredUrls(ratio.pct, ratio.min, (ratio as RatioRule).steps).catch(() => [] as string[]) : [])
   const okPlatform = new Map<string, boolean>()
   for (const v of videos) {
     const url = String(v.url ?? '')
@@ -6984,6 +7074,55 @@ export async function pickPriorityProductForUrl(
   const served: Record<string, number> = {}
   for (const r of c.rows) served[r.product] = r.n
   return choosePriorityProduct(candidates, setting, found, served, priorityBlocksFor(setting, candidates))
+}
+
+/**
+ * ONE PRODUCT PER LINK. Once a link has a product — the one whose comment was
+ * found on the video (most found wins), else the first one served on it — that
+ * product is the only one it is ever served. Without this, priority serving
+ * walked down its list (8 tries each) and left a video with three products'
+ * comments. Returns null for a link with no product yet.
+ *
+ * With priority serving on (TikTok), `exhausted` says the product has had its
+ * tries and none of ours was found: serve nothing, as the old rule did once
+ * every product was used up (the genre's block switch still applies).
+ */
+export async function pickStickyProductForUrl(
+  url: string,
+  candidates: readonly string[],
+  priority?: PriorityServe | null
+): Promise<{ product: string; exhausted: boolean } | null> {
+  if (candidates.length === 0) return null
+  await ensureClickedTable()
+  const [f, c] = await Promise.all([
+    pool.query<{ product: string; n: number }>(
+      `SELECT product, COUNT(*)::int AS n FROM link_product_comment
+        WHERE url = $1 AND product IS NOT NULL GROUP BY product`,
+      [url]
+    ),
+    pool.query<{ product: string; n: number }>(
+      `SELECT product, COUNT(*)::int AS n FROM clicked_link
+        WHERE url = $1 AND product IS NOT NULL GROUP BY product
+        ORDER BY MIN(clicked_at) ASC`,
+      [url]
+    ),
+  ])
+  const found: Record<string, number> = {}
+  for (const r of f.rows) found[r.product] = r.n
+  const served: Record<string, number> = {}
+  for (const r of c.rows) served[r.product] = r.n
+  let product: string | null = null
+  let bestN = 0
+  for (const p of candidates) {
+    if ((found[p] ?? 0) > bestN) { product = p; bestN = found[p] }
+  }
+  if (!product) product = c.rows.map((r) => r.product).find((p) => candidates.includes(p)) ?? null
+  if (!product) return null
+  let exhausted = false
+  if (priority?.enabled && platformFromUrl(url) === 'tiktok') {
+    exhausted = !!choosePriorityProduct([product], priority, found, served, priorityBlocksFor(priority, candidates))?.exhausted
+  }
+  return { product, exhausted }
 }
 
 /** Stable 32-bit hash of a string — same URL, same number, every process. */
@@ -13087,7 +13226,7 @@ export async function getRatioRetiredAmong(links: { url: string; genre: string }
   for (const l of links) {
     const rule = byGenre[l.genre] ?? shared
     if (!(rule.pct > 0)) continue
-    const k = `${rule.pct}:${rule.min}`
+    const k = ruleKey(rule)
     const g = groups.get(k) ?? { rule, urls: [] }
     g.urls.push(l.url)
     groups.set(k, g)
@@ -13099,11 +13238,8 @@ export async function getRatioRetiredAmong(links: { url: string; genre: string }
     const { rows } = await pool.query<{ url: string }>(
       `SELECT s.url FROM link_comment_scan s
          LEFT JOIN ${PENDING_SERVED_SQL} ON p.url = s.url
-        WHERE s.url = ANY($3::text[]) AND s.our_count + COALESCE(p.n, 0) > 0
-          AND (s.our_count + COALESCE(p.n, 0)) * 100.0
-              >= $1 * (GREATEST(COALESCE(s.total_count, 0), s.read_count, s.our_count, 1) + COALESCE(p.n, 0))
-          AND s.our_count + COALESCE(p.n, 0) >= $2`,
-      [rule.pct, rule.min, urls]
+        WHERE s.url = ANY($1::text[]) AND ${ratioSql(rule.pct, rule.min, rule.steps)}`,
+      [urls]
     )
     for (const r of rows) out.add(r.url)
   }

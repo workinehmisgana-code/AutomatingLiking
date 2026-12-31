@@ -1,0 +1,34 @@
+{
+ "date": "2026-12-30",
+ "items": [
+  {
+   "id": "post-0",
+   "kind": "post",
+   "sig": "post|15:28|15:35|",
+   "window": [
+    "15:28",
+    "15:35"
+   ],
+   "at": "2026-12-30T15:33:13",
+   "end": "2026-12-30T15:35:00",
+   "status": "pending",
+   "tries": 0,
+   "note": ""
+  },
+  {
+   "id": "browse-0",
+   "kind": "browse",
+   "sig": "browse|15:35|16:00|[20, 30]",
+   "window": [
+    "15:35",
+    "16:00"
+   ],
+   "at": "2026-12-30T15:44:37",
+   "end": "2026-12-30T16:00:00",
+   "status": "skipped",
+   "tries": 0,
+   "note": "rest: not every day looks the same",
+   "minutes": 23
+  }
+ ]
+}

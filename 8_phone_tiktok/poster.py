@@ -161,7 +161,7 @@ def post_next(dev, cfg, st, log=None, stop=lambda: False):
         if caption:
             H.tap_in(dev, box)
             s.pause(1, 2)
-            dev.text(caption + " ")  # a trailing space closes TikTok's hashtag suggestion list
+            H.type_text(dev, caption + " ", stop=stop)  # a trailing space closes TikTok's hashtag suggestion list
             s.pause(1, 2)
             if dev.keyboard_shown():
                 dev.back()
@@ -179,6 +179,7 @@ def post_next(dev, cfg, st, log=None, stop=lambda: False):
         if p["dry_run"]:
             log("DRY RUN: reached the final Post screen, not publishing (switch off 'dry run' to publish)")
             return "dry_run", "reached the Post screen and stopped"
+        s.dwell([3, 14])  # a last look over it before pressing Post
         H.tap_in(dev, post_btn)
         log("tapped Post, waiting for the upload to hand off")
         s.pause(5, 8)
@@ -192,6 +193,20 @@ def post_next(dev, cfg, st, log=None, stop=lambda: False):
         if os.path.exists(side):
             shutil.move(side, os.path.join(st.posted, os.path.basename(side)))
         st.record("posts")
+        try:  # having posted, a person goes and looks at it
+            if H.chance(0.75):
+                s.pause(4, 12)
+                s.to_feed()
+                prof = s.find(desc="Profile", region=(0, .88, 0, 1))
+                if prof:
+                    log("looking at the new post on the profile")
+                    H.tap_in(dev, prof)
+                    s.pause(2.5, 4)
+                    s.dwell([8, 25])
+        except Stop:
+            raise
+        except Exception:
+            pass
         return "posted", f"posted {name}"
     except Stop:
         return fail("stopped")

@@ -262,14 +262,29 @@ function winEditor(list, withMinutes) {
 function addWin(list, m) { get(list).push(m ? {start:'20:00', end:'22:00', minutes:[10,20]} : {start:'12:00', end:'14:00'}); dirty(); render(); }
 function delWin(list, i) { get(list).splice(i, 1); dirty(); render(); }
 
+// "in 2h 14m" for what is still to come, "3h 5m ago" for what has passed. Counted from the
+// browser's clock, which is the PC's, the same one the schedule runs on.
+function eta(at, status) {
+  if (status === 'running') return 'running now';
+  const s = Math.round((new Date(at).getTime() - Date.now()) / 1000), a = Math.abs(s);
+  const h = Math.floor(a / 3600), m = Math.floor((a % 3600) / 60), sec = a % 60;
+  const t = h ? `${h}h ${m}m` : m ? `${m}m ${String(sec).padStart(2, '0')}s` : `${sec}s`;
+  if (status === 'pending') return s <= 0 ? 'due now' : `in ${t}`;
+  return `${t} ago`;
+}
+setInterval(() => document.querySelectorAll('.eta').forEach(e => { e.textContent = eta(e.dataset.at, e.dataset.st); }), 1000);
+
 function schedule() {
   const items = ST?.plan?.items || [];
   const nm = it => it.kind === 'post' ? 'Post a video' : `Browse ~${it.minutes} min`;
   return `<h2>Schedule</h2><p class="sub">Each window gets one job at a random moment inside it, re-rolled every day. Two post windows means two posts a day.</p>
   <div class="card"><div class="bar"><label class="toggle"><input type="checkbox" ${ST?.automation ? 'checked' : ''} onchange="act(()=>api('/api/automation',{enabled:this.checked}))"> <b>Automation ${ST?.automation ? 'ON' : 'OFF'}</b></label>
     <span class="muted">Jobs only run while the dashboard program is running and the phone is connected.</span></div></div>
-  <h3>Today's plan</h3><div class="card">${items.length ? `<table><tr><th>Time</th><th>Job</th><th>Window</th><th>Status</th><th></th></tr>${items.map(it => `
-    <tr><td><b>${it.at.slice(11, 16)}</b></td><td>${nm(it)}</td><td class="muted">${it.window[0]}–${it.window[1]}</td>
+  <h3>Day-to-day variation</h3><div class="card">${F({p:'variation.enabled', t:'bool', l:'Vary the days', h:'Some jobs and now and then a whole day are skipped, and weekend sessions run longer, so no two days look alike. Decided once per day.'})}
+    ${F({p:'variation.p_skip_browse', t:'prob', l:'Skip a browsing session'})}${F({p:'variation.p_skip_post', t:'prob', l:'Skip a post'})}${F({p:'variation.p_day_off', t:'prob', l:'Whole day off'})}
+    ${F({p:'variation.weekend_extra_pct', t:'int', l:'Longer sessions at the weekend', u:'% longer'})}<p class="muted" style="margin:8px 0 0">Applies from tomorrow's plan; today's stays as rolled unless you press Re-roll.</p></div>
+  <h3>Today's plan</h3><div class="card">${items.length ? `<table><tr><th>Time</th><th>Starts in</th><th>Job</th><th>Window</th><th>Status</th><th></th></tr>${items.map(it => `
+    <tr><td><b>${it.at.slice(11, 16)}</b></td><td class="muted" style="white-space:nowrap"><span class="eta" data-at="${esc(it.at)}" data-st="${esc(it.status)}">${eta(it.at, it.status)}</span></td><td>${nm(it)}</td><td class="muted">${it.window[0]}–${it.window[1]}</td>
     <td><span class="badge ${it.status.replace(' ','')}">${it.status}</span> <span class="muted">${esc(it.note || '')}</span></td>
     <td>${it.status === 'pending' ? `<button class="btn sec sm" onclick="act(()=>api('/api/plan/skip',{id:'${it.id}'}))">Skip</button>` : ''}</td></tr>`).join('')}</table>` : '<p class="muted">Nothing planned.</p>'}
     <div style="margin-top:10px"><button class="btn sec sm" onclick="act(()=>api('/api/plan/reroll',{}),'New random times picked')">Re-roll pending times</button></div></div>
@@ -288,6 +303,9 @@ function browse() {
   section('Creator profiles', [B('p_profile','prob','Visit the creator\'s profile'), B('profile_dwell','range','Time on profile','','sec'), B('profile_scrolls','range','Scroll the profile','times'), B('p_profile_video','prob','Open one of their videos')]) +
   section('Search', [B('p_search','prob','Run a search'), B('search_queries','list','What to search','One per line. Letters and numbers only.'), B('search_tabs','tabs','Result tabs to look at'),
     B('search_scrolls','range','Scroll the results','times'), B('search_dwell','range','Time on results','','sec'), B('p_search_open_result','prob','Open a result')]) +
+  section('What this account is about', [B('interests','list','Interests','One per line. Videos that mention one of these are liked far more often, and searches mostly use them. Empty = no preference.')]) +
+  section('Looking like a person', [B('p_quick_skip','prob','Skip a video that does not grab you','Gone after a second or two, never liked'), B('p_inbox','prob','Look at the Inbox'), B('p_discover','prob','Look at Discover'),
+    B('p_leave_app','prob','Put the phone down for a minute','Goes Home, comes back 15 to 85 seconds later'), B('p_cut_short','prob','End a session early','Some sessions stop at 40 to 85% of their length')]) +
   section('Human touches', [B('p_idle','prob','Pause as if distracted'), B('idle_seconds','range','How long','','sec'), B('max_errors','int','Stop after this many errors in a row')]);
 }
 
@@ -336,7 +354,8 @@ function phone() {
   <div class="card"><div class="bar"><span class="dot ${d.connected ? 'ok' : 'bad'}"></span><b>${d.connected ? 'Connected' : 'Not connected'}</b>
     ${d.connected ? `<span class="muted">${esc(d.model || '')} · ${esc(d.hw)} · via ${d.via} · ${d.screen || ''} · battery ${d.battery ?? '?'}%${d.charging ? ' (charging)' : ''} · TikTok ${d.tiktok ? 'installed' : '<span class="warn">not found</span>'}</span>` : `<span class="muted">${esc(d.hw || '')}</span>`}</div>
     ${d.battery != null && d.battery < 20 && !d.charging ? '<p class="warn" style="margin:8px 0 0">Battery is low. Plug the phone in.</p>' : ''}</div>
-  <h3>App</h3><div class="card"><div class="row"><div class="lab">TikTok app<small>auto finds the normal TikTok app</small></div><div class="ctl"><input type="text" value="${esc(S.device.package)}" data-p="device.package" data-t="txt" style="width:260px"></div></div></div>`;
+  <h3>App</h3><div class="card"><div class="row"><div class="lab">TikTok app<small>auto finds the normal TikTok app</small></div><div class="ctl"><input type="text" value="${esc(S.device.package)}" data-p="device.package" data-t="txt" style="width:260px"></div></div>
+    <div class="row"><div class="lab">After a job<small>What to do with TikTok when a browsing session or a post ends</small></div><div class="ctl"><select data-p="device.after_job" data-t="txt">${[['home', 'Press Home (TikTok stays in the background)'], ['close', 'Close TikTok completely'], ['open', 'Leave TikTok open']].map(([k, n]) => `<option value="${k}" ${(S.device.after_job || 'home') === k ? 'selected' : ''}>${n}</option>`).join('')}</select></div></div></div>`;
 }
 document.addEventListener('input', e => { if (e.target.dataset.t === 'txt') set(e.target.dataset.p, e.target.value.trim() || 'auto'); });
 async function devAct(action, hostport, code) { const r = await act(() => api('/api/device', {action, hostport, code})); if (r) toast(r.output || 'Done'); }

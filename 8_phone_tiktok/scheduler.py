@@ -76,6 +76,11 @@ def sync_plan(st, cfg, reroll=False):
     if cfg["sessions"]["enabled"]:
         wanted += [("browse", i, w) for i, w in enumerate(cfg["sessions"]["windows"])]
     now = dt.datetime.now()
+    var = cfg["variation"]
+    # Decided from the DATE and this phone, not drawn fresh: a re-roll, a restart or the next
+    # tick must not turn a rest day into a working one (or the reverse).
+    day_off = var["enabled"] and random.Random(f"{today}|{st.root}|off").random() < var["p_day_off"]
+    weekend = today.weekday() >= 5
     for kind, i, w in wanted:
         iid, sig = f"{kind}-{i}", _sig(kind, w)
         prev = old.get(iid)
@@ -88,6 +93,14 @@ def sync_plan(st, cfg, reroll=False):
                 "end": b.isoformat(timespec="seconds"), "status": "pending", "tries": 0, "note": ""}
         if kind == "browse":
             item["minutes"] = random.randint(*w["minutes"])
+            if var["enabled"] and weekend:  # longer sessions at the weekend
+                item["minutes"] = int(item["minutes"] * (1 + var["weekend_extra_pct"] / 100))
+        if var["enabled"]:
+            skip_p = var["p_skip_post"] if kind == "post" else var["p_skip_browse"]
+            if day_off:
+                item["status"], item["note"] = "skipped", "day off: not every day looks the same"
+            elif random.Random(f"{today}|{st.root}|{iid}").random() < skip_p:
+                item["status"], item["note"] = "skipped", "rest: not every day looks the same"
         items.append(item)
     plan["items"] = sorted(items, key=lambda x: x["at"])
     save_plan(st, plan)
@@ -154,9 +167,11 @@ class Worker:
     def _run(self, kind, minutes, on_done):
         st = self.st
         status, msg = "failed", ""
+        dev = cfg = None
         try:
             cfg = st.load()
             dev = adb.Device(hw=self.hw)
+            dev.patience = 60  # a USB or Wi-Fi blink of up to a minute is waited out, not failed
             if self.phone.get("account"):  # TikTok is on whichever account was used last: switch first
                 accounts.ensure_account(dev, cfg, self.phone["account"], log=st.log, stop=self.stop_flag.is_set)
             if kind == "browse":
@@ -171,6 +186,8 @@ class Worker:
             st.log(f"job failed: {e}")
             st.record("errors")
         finally:
+            if dev is not None and cfg is not None:
+                tiktok.leave_app(dev, cfg, log=st.log)  # still holding the phone's lock
             self.last = {"kind": kind, "status": status, "message": msg, "at": time.strftime("%H:%M:%S")}
             self.job = None
             self.hw_lock.release()

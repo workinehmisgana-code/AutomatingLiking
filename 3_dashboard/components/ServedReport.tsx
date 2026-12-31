@@ -1,6 +1,6 @@
 'use client'
 
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 
 interface Day {
   day: string
@@ -24,6 +24,44 @@ interface Report {
 const pct = (a: number, b: number) => (b > 0 ? `${Math.round((a / b) * 100)}%` : '–')
 const mins = (m: number | null) => (m == null ? '–' : m < 90 ? `${Math.round(m)} min` : `${(m / 60).toFixed(1)} h`)
 const n = (v: number) => v.toLocaleString()
+
+const EVERY = [1, 2, 3, 5, 10, 15, 30, 60]
+const LAG = [2, 5, 10, 15, 20, 30, 45, 60, 90, 120]
+
+/** How often the check starts and how long after a click it reads — saved at once, live next minute. */
+function Timing({ onSaved }: { onSaved: () => void }) {
+  const [t, setT] = useState<{ everyMin: number; lagMin: number } | null>(null)
+  const [msg, setMsg] = useState('')
+  useEffect(() => {
+    fetch('/api/admin/served-check').then((r) => r.json()).then((d) => d.timing && setT(d.timing)).catch(() => {})
+  }, [])
+  async function save(next: { everyMin: number; lagMin: number }) {
+    setT(next); setMsg('Saving…')
+    try {
+      const r = await fetch('/api/admin/served-check', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(next) })
+      const d = await r.json()
+      if (!r.ok) throw new Error(d.error || 'failed')
+      setT(d.timing); setMsg('Saved — applies from the next minute.'); onSaved()
+    } catch (e) { setMsg(`Could not save: ${String(e)}`) }
+  }
+  if (!t) return null
+  const sel = 'rounded border border-zinc-700 bg-zinc-900 px-2 py-1 text-zinc-100'
+  const opts = (list: number[], cur: number) => (list.includes(cur) ? list : [...list, cur].sort((a, b) => a - b))
+  return (
+    <div className="flex flex-wrap items-center gap-2 rounded-lg border border-zinc-800 p-3">
+      <span>Start a check every</span>
+      <select className={sel} value={t.everyMin} onChange={(e) => void save({ ...t, everyMin: Number(e.target.value) })}>
+        {opts(EVERY, t.everyMin).map((m) => <option key={m} value={m}>{m} min</option>)}
+      </select>
+      <span>and read links served at least</span>
+      <select className={sel} value={t.lagMin} onChange={(e) => void save({ ...t, lagMin: Number(e.target.value) })}>
+        {opts(LAG, t.lagMin).map((m) => <option key={m} value={m}>{m} min</option>)}
+      </select>
+      <span>ago.</span>
+      <span className="text-zinc-500">{msg}</span>
+    </div>
+  )
+}
 
 /**
  * Is the comment check working? Per day: how many TikTok links were served, how many of those
@@ -84,6 +122,7 @@ export default function ServedReport() {
           <span className="text-zinc-500">The first load can take 10–20 s; results are kept for 5 min.</span>
         </div>
         {err && <div className="text-red-400">{err}</div>}
+        <Timing onSaved={() => load(days, true)} />
         {data && (
           <>
             <div className="rounded-lg border border-zinc-800 p-3 leading-relaxed">

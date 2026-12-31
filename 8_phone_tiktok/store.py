@@ -14,7 +14,9 @@ REGISTRY = os.path.join(HERE, "phones.json")
 VIDEO_EXT = (".mp4", ".mov", ".m4v", ".webm", ".3gp")
 
 DEFAULTS = {
-    "device": {"package": "auto"},
+    # after_job: what to do with TikTok when a job ends. "home" = press Home (the app stays in
+    # the background), "close" = force-stop it as well, "open" = leave it on screen.
+    "device": {"package": "auto", "after_job": "home"},
     "automation": {"enabled": False},
     "browse": {
         "watch_seconds": [3, 22],
@@ -39,12 +41,23 @@ DEFAULTS = {
         "p_switch_tab": 0.03,
         "p_idle": 0.05,
         "idle_seconds": [8, 30],
+        # --- looking like a person ---
+        "p_quick_skip": 0.15,   # a video that does not grab you is gone in a second or two
+        "p_inbox": 0.03,        # a look at the Inbox tab
+        "p_discover": 0.03,     # a look at the Discover tab
+        "p_leave_app": 0.02,    # put the phone down for a minute, then come back
+        "p_cut_short": 0.10,    # a session that ends early, as if something came up
+        "interests": [],        # topics this account is about: likes and searches lean towards them
         "max_videos": 0,
         "max_likes": 15,
         "max_saves": 10,
         "max_follows": 3,
         "max_errors": 5,
     },
+    # Day-to-day variation: no real person does the same thing every day. Decided once per day
+    # (seeded by the date), so a re-roll or a restart does not change it.
+    "variation": {"enabled": True, "p_day_off": 0.04, "p_skip_browse": 0.15, "p_skip_post": 0.08,
+                  "weekend_extra_pct": 30},
     "sessions": {
         "enabled": False,
         "windows": [
@@ -115,7 +128,13 @@ def clean(s):
     for k in ("max_videos", "max_likes", "max_saves", "max_follows", "max_errors"):
         b[k] = int(max(0, _num(b[k], D[k])))
     b["search_queries"] = [str(q).strip() for q in b["search_queries"] if str(q).strip()]
+    b["interests"] = [str(q).strip().lower() for q in b["interests"] if str(q).strip()]
     b["search_tabs"] = [t for t in b["search_tabs"] if t in ("Top", "Videos", "Users")]
+    v = s["variation"]
+    v["enabled"] = bool(v["enabled"])
+    for k in ("p_day_off", "p_skip_browse", "p_skip_post"):
+        v[k] = round(max(0.0, min(1.0, _num(v[k], DEFAULTS["variation"][k]))), 3)
+    v["weekend_extra_pct"] = int(max(0, min(200, _num(v["weekend_extra_pct"], 30))))
     s["sessions"]["enabled"] = bool(s["sessions"]["enabled"])
     s["sessions"]["windows"] = [
         {"start": _hhmm(w.get("start"), "08:00"), "end": _hhmm(w.get("end"), "09:00"),
@@ -132,6 +151,8 @@ def clean(s):
                          ("retry_minutes", 5, 1, 120), ("max_tries", 3, 1, 10)):
         p[k] = int(max(lo, min(hi, _num(p[k], d))))
     s["automation"]["enabled"] = bool(s["automation"]["enabled"])
+    if s["device"].get("after_job") not in ("open", "home", "close"):
+        s["device"]["after_job"] = "home"
     return s
 
 
@@ -301,7 +322,14 @@ def add_phone(name, hw, account=""):
             raise ValueError("that phone is already added; to add another TikTok account on it, give the account's @handle")
         if account and any(_handle(p.get("account")) == account for p in same):
             raise ValueError(f"@{account} is already added on that phone")
-        n = 1 + max([int(p["id"][1:]) for p in items if p["id"][1:].isdigit()] or [0])
+        # Never reuse the id of a folder that is still on disk: removing a phone keeps its
+        # folder, and a new phone given the same id would inherit that one's settings and queue.
+        used = [int(p["id"][1:]) for p in items if p["id"][1:].isdigit()]
+        try:
+            used += [int(d[1:]) for d in os.listdir(PHONES_DIR) if re.fullmatch(r"p\d+", d)]
+        except OSError:
+            pass
+        n = 1 + max(used or [0])
         p = {"id": f"p{n}", "name": (name or (f"@{account}" if account else f"Phone {n}")).strip(), "hw": hw}
         if account:
             p["account"] = account

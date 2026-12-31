@@ -4,7 +4,8 @@ import { auth } from '@/lib/auth'
 import { isAdminEmail } from '@/lib/config'
 import { pool, ensureClickedTable, getAppState } from '@/lib/db'
 import { cached } from '@/lib/poolCache'
-import { SERVED_DONE_AT_KEY, SERVED_CHECK_MINUTES, SERVED_LAG_MINUTES } from '@/lib/pipeline'
+import { SERVED_DONE_AT_KEY } from '@/lib/pipeline'
+import { getServedCheck } from '@/lib/servedCheck'
 
 export const dynamic = 'force-dynamic'
 export const maxDuration = 120
@@ -28,14 +29,14 @@ const SQL = `
 WITH c AS (
   SELECT (c.clicked_at AT TIME ZONE 'UTC')::date AS d, c.url, c.clicked_at,
          (c.served_comment IS NOT NULL AND btrim(c.served_comment) <> '') AS has_comment,
-         (s.scanned_at IS NOT NULL AND s.scanned_at >= c.clicked_at + interval '10 minutes') AS checked,
-         (c.clicked_at > now() - interval '10 minutes') AS too_new,
-         (c.clicked_at > now() - interval '30 minutes') AS recent,
+         (s.scanned_at IS NOT NULL AND s.scanned_at >= c.clicked_at + ($2::int * interval '1 minute')) AS checked,
+         (c.clicked_at > now() - ($2::int * interval '1 minute')) AS too_new,
+         (c.clicked_at > now() - (($2::int + 20) * interval '1 minute')) AS recent,
          CASE WHEN c.clicked_at > now() - interval '24 hours'
-                   AND s.scanned_at >= c.clicked_at + interval '10 minutes'
+                   AND s.scanned_at >= c.clicked_at + ($2::int * interval '1 minute')
               THEN EXTRACT(EPOCH FROM (s.scanned_at - c.clicked_at)) / 60 END AS lag_min,
          CASE WHEN c.served_comment IS NOT NULL AND btrim(c.served_comment) <> ''
-                   AND s.scanned_at >= c.clicked_at + interval '10 minutes'
+                   AND s.scanned_at >= c.clicked_at + ($2::int * interval '1 minute')
               THEN EXISTS (
                 SELECT 1 FROM link_product_comment p
                  WHERE p.url = c.url
@@ -66,11 +67,12 @@ export async function GET(req: NextRequest) {
   if (!isAdminEmail(session?.user?.email)) return NextResponse.json({ error: 'Forbidden' }, { status: 403 })
   const days = Math.min(30, Math.max(1, Math.floor(Number(req.nextUrl.searchParams.get('days'))) || 7))
   try {
+    const timing = await getServedCheck()
     // ?fresh=1 (the Refresh button) skips the 5-minute cache.
-    const key = req.nextUrl.searchParams.get('fresh') === '1' ? `servedReport:${days}:${Date.now()}` : `servedReport:${days}`
+    const key = req.nextUrl.searchParams.get('fresh') === '1' ? `servedReport:${days}:${timing.lagMin}:${Date.now()}` : `servedReport:${days}:${timing.lagMin}`
     const days_ = await cached(key, 5 * 60_000, async () => {
       await ensureClickedTable()
-      const { rows } = await pool.query(SQL, [days])
+      const { rows } = await pool.query(SQL, [days, timing.lagMin])
       return rows
     })
     const [doneAt, running] = await Promise.all([
@@ -81,8 +83,8 @@ export async function GET(req: NextRequest) {
     return NextResponse.json({
       days: days_,
       check: {
-        everyMinutes: SERVED_CHECK_MINUTES,
-        lagMinutes: SERVED_LAG_MINUTES,
+        everyMinutes: timing.everyMin,
+        lagMinutes: timing.lagMin,
         lastFinishedAt: Number.isFinite(done) && done > 0 ? new Date(done).toISOString() : null,
         running: running === '1',
       },

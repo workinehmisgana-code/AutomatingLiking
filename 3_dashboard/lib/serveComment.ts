@@ -6,6 +6,7 @@ import {
   pickFairProductForUrl,
   getPriorityServe,
   pickPriorityProductForUrl,
+  pickStickyProductForUrl,
   blockLinks,
   PRIORITY_EXHAUSTED_REASON,
   getProductCommentSettings,
@@ -291,6 +292,9 @@ export async function productOrderForUrl(
   // it weighs the genre's full product list.
   const priority = await getPriorityServe().catch(() => null)
   if (priority?.enabled && platform === 'tiktok' && genreProducts.length > 0) {
+    // ONE PRODUCT PER LINK: a link that already has one keeps it.
+    const sticky = await pickStickyProductForUrl(url, genreProducts, priority).catch(() => null)
+    if (sticky) return { category, order: sticky.exhausted ? [] : [sticky.product] }
     const pick = await pickPriorityProductForUrl(url, genreProducts, priority).catch(() => null)
     // Every product had its tries and none of ours is on it: nothing is served
     // (and the click route blocks the link — retirePriorityExhausted).
@@ -303,6 +307,11 @@ export async function productOrderForUrl(
   // or a reserved product to a link it does not cover.
   const products = await applyReviveRule(url, genreProducts).catch(() => genreProducts)
   if (products.length === 0) return { category, order: [] }
+
+  // ONE PRODUCT PER LINK: the product already on this link is the only one it is
+  // served — no falling through to the others when its bank is thin.
+  const sticky = await pickStickyProductForUrl(url, products).catch(() => null)
+  if (sticky) return { category, order: [sticky.product] }
 
   const first = await pickFairProductForUrl(url, products).catch(() => null)
   if (!first) return { category, order: [] }
@@ -337,7 +346,9 @@ export async function retirePriorityExhausted(url: string): Promise<boolean> {
     // replaces the revive rule, so every product must have had its tries.
     const products = (await activeProductsForPlatform('tiktok')).filter((p) => inGenre.has(p))
     if (products.length === 0) return false
-    const pick = await pickPriorityProductForUrl(url, products, priority)
+    const pick =
+      (await pickStickyProductForUrl(url, products, priority).catch(() => null)) ??
+      (await pickPriorityProductForUrl(url, products, priority))
     if (!pick?.exhausted) return false
     const ranked = [...priority.order.filter((p) => products.includes(p)),
       ...products.filter((p) => !priority.order.includes(p)).sort()]

@@ -1,5 +1,6 @@
 """Thin adb wrapper: pairing, connecting, input, screen inspection."""
 import os
+import random
 import re
 import shutil
 import subprocess
@@ -27,7 +28,24 @@ class PhoneGone(RuntimeError):
 _GONE = re.compile(r"device (?:'[^']*' )?(?:not found|offline|unauthorized)|no devices/emulators|connection (?:reset|refused|timed out)|closed", re.I)
 
 
-def raw(*args, serial=None, timeout=30, binary=False):
+def _wait_back(serial, seconds):
+    """Wait for `serial` to be listed as a working device again. USB cables and ports drop
+    out for a few seconds at a time and come back under the same serial."""
+    end = time.time() + seconds
+    while time.time() < end:
+        time.sleep(2)
+        try:
+            if any(s == serial and st == "device" for s, st in devices()):
+                return True
+        except Exception:
+            pass
+    return False
+
+
+def raw(*args, serial=None, timeout=30, binary=False, patience=0):
+    """Run adb. With `patience` (seconds) a phone that drops off is waited for and the command
+    run once more, so a connection that blinks does not fail a whole job; without it a lost
+    phone raises PhoneGone straight away."""
     cmd = [find_adb()] + (["-s", serial] if serial else []) + list(args)
     try:
         r = subprocess.run(cmd, capture_output=True, timeout=timeout, env=_env())
@@ -41,6 +59,8 @@ def raw(*args, serial=None, timeout=30, binary=False):
     # read came back EMPTY and the loops above carried on tapping a screen they could not
     # see. A failed call whose error says the device is gone is raised, not returned.
     if serial and r.returncode != 0 and _GONE.search(err):
+        if patience and _wait_back(serial, patience):
+            return raw(*args, serial=serial, timeout=timeout, binary=binary, patience=0)
         raise PhoneGone(err.strip().splitlines()[0][:160] if err.strip() else "phone not reachable")
     return r.returncode, out, err
 
@@ -130,10 +150,11 @@ class Device:
             hw = phone["hw"]
         self.hw = hw
         self.serial = serial
+        self.patience = 0  # seconds to wait for the phone to come back after a drop (set by jobs)
         self.w, self.h = self._size()
 
     def sh(self, *args, timeout=30):
-        _, out, _ = raw("shell", *args, serial=self.serial, timeout=timeout)
+        _, out, _ = raw("shell", *args, serial=self.serial, timeout=timeout, patience=self.patience)
         return out
 
     def _size(self):
@@ -144,10 +165,17 @@ class Device:
 
     # ---- input -------------------------------------------------------
     def tap(self, x, y):
-        self.sh("input", "tap", str(int(x)), str(int(y)))
+        """A finger rests on the glass for 50-120 ms; `input tap` presses for none at all.
+        A swipe that ends where it began is the same thing with a press time."""
+        x, y = int(x), int(y)
+        self.sh("input", "swipe", str(x), str(y), str(x + random.choice((-1, 0, 0, 1))), str(y),
+                str(random.randint(50, 120)))
 
     def double_tap(self, x, y):
-        self.sh(f"input tap {int(x)} {int(y)}; sleep 0.09; input tap {int(x)} {int(y)}")
+        x, y = int(x), int(y)
+        a, b = random.randint(40, 85), random.randint(40, 85)
+        gap = random.randint(70, 140) / 1000
+        self.sh(f"input swipe {x} {y} {x} {y} {a}; sleep {gap:.3f}; input swipe {x + 1} {y} {x + 1} {y} {b}")
 
     def swipe(self, x1, y1, x2, y2, ms):
         self.sh("input", "swipe", *[str(int(v)) for v in (x1, y1, x2, y2, ms)])
@@ -192,7 +220,7 @@ class Device:
         self.sh("monkey", "-p", pkg, "-c", "android.intent.category.LAUNCHER", "1")
 
     def screenshot(self, path):
-        _, out, _ = raw("exec-out", "screencap", "-p", serial=self.serial, binary=True, timeout=30)
+        _, out, _ = raw("exec-out", "screencap", "-p", serial=self.serial, binary=True, timeout=30, patience=self.patience)
         with open(path, "wb") as f:
             f.write(out)
 
@@ -204,7 +232,7 @@ class Device:
         for attempt in range(2):
             self.sh("rm", "-f", "/sdcard/ui.xml")
             self.sh("uiautomator", "dump", "/sdcard/ui.xml", timeout=60)
-            _, xml, _ = raw("exec-out", "cat", "/sdcard/ui.xml", serial=self.serial, timeout=20)
+            _, xml, _ = raw("exec-out", "cat", "/sdcard/ui.xml", serial=self.serial, timeout=20, patience=self.patience)
             try:
                 root = ET.fromstring(xml[xml.index("<"):])
                 break

@@ -3,7 +3,7 @@
     "package": "auto"
   },
   "automation": {
-    "enabled": false
+    "enabled": true
   },
   "browse": {
     "watch_seconds": [

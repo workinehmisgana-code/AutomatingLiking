@@ -1,9 +1,10 @@
 {
   "device": {
-    "package": "auto"
+    "package": "auto",
+    "after_job": "home"
   },
   "automation": {
-    "enabled": false
+    "enabled": true
   },
   "browse": {
     "watch_seconds": [
@@ -65,11 +66,24 @@
       8.0,
       30.0
     ],
+    "p_quick_skip": 0.15,
+    "p_inbox": 0.03,
+    "p_discover": 0.03,
+    "p_leave_app": 0.02,
+    "p_cut_short": 0.1,
+    "interests": [],
     "max_videos": 0,
     "max_likes": 15,
     "max_saves": 10,
     "max_follows": 3,
     "max_errors": 5
+  },
+  "variation": {
+    "enabled": true,
+    "p_day_off": 0.04,
+    "p_skip_browse": 0.15,
+    "p_skip_post": 0.08,
+    "weekend_extra_pct": 30
   },
   "sessions": {
     "enabled": true,
@@ -78,8 +92,8 @@
         "start": "08:00",
         "end": "11:00",
         "minutes": [
-          10,
-          20
+          25,
+          40
         ]
       },
       {
@@ -87,7 +101,7 @@
         "end": "15:00",
         "minutes": [
           10,
-          20
+          40
         ]
       },
       {
@@ -102,11 +116,11 @@
   },
   "posting": {
     "enabled": true,
-    "dry_run": true,
+    "dry_run": false,
     "windows": [
       {
-        "start": "09:00",
-        "end": "12:00"
+        "start": "15:36",
+        "end": "15:45"
       },
       {
         "start": "18:00",
