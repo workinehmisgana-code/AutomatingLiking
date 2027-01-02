@@ -1486,12 +1486,32 @@ export const GENRE_DRAFT_SYSTEM = [
 const CLASSIFY_BIO_RULE =
   'Some titles are followed by "| channel bio: ...", the profile description of the account that ' +
   'posted it. Judge in two steps. STEP 1, the title alone: if it fits a topic, it is RELATED; if it ' +
-  'names a clearly different subject (a recipe, a dance, a game, a product or topic outside the list), ' +
+  'names a clearly different subject (a recipe, a dance, a game, a product from another category, a topic outside the list), ' +
   'it is NOT related and the bio is IGNORED. STEP 2, only for a title that says nothing about its ' +
   'subject (a trend caption, a joke, a feeling, "pov", "this saved me", hashtags like #fyp): it is ' +
   'RELATED when the bio shows the channel is clearly about one of the topics, otherwise NOT related. ' +
   'Examples with a bio about AI humanizers: "pov: finals week #fyp" -> related (step 2); ' +
   '"my favourite pasta recipe #cooking" -> NOT related (step 1). '
+
+/**
+ * PRODUCT AND BRAND NAMES IN A TITLE. A title often names a tool and says
+ * nothing else ("Is Undetectable AI worth it?", "Wix vs Squarespace", "I tried
+ * Gamma for my deck"). The topic list cannot name every product, so the model
+ * is told to use what it KNOWS about the product: what it is and what it is
+ * for decides which genre the title belongs to, even when the name appears
+ * nowhere in the list above. Only a product that does something else (a game,
+ * a food brand, a phone) makes the title unrelated.
+ */
+const CLASSIFY_PRODUCT_RULE =
+  'TITLES OFTEN NAME A PRODUCT, TOOL, APP OR BRAND with little else. The topics above do not list ' +
+  'every product, so use YOUR OWN KNOWLEDGE of what the named product is and does: if it is a ' +
+  'product of the kind these topics are about (a tool in that category, a competitor, an ' +
+  'alternative, a review or comparison of such tools), the title is RELATED even though the name ' +
+  'is not mentioned above. If it is a product from a different category, it is NOT related. If you ' +
+  'do not recognise the name, judge by the rest of the title and do not guess it into the genre. ' +
+  'Examples for a genre about AI humanizers and detectors: "Is Undetectable AI worth it?" -> ' +
+  'related (it is an AI humanizer); "Wix vs Squarespace" -> NOT related (website builders); ' +
+  '"my GPTZero score dropped" -> related (an AI detector). '
 
 export function classifySystem(genre: Genre): string {
   const { subject } = GENRE_COPY[genre].related
@@ -1499,6 +1519,7 @@ export function classifySystem(genre: Genre): string {
     'You classify short social-media video titles/captions. A title is RELATED when it is ' +
     `${subject}. ` +
     'Anything else is NOT related. ' +
+    CLASSIFY_PRODUCT_RULE +
     CLASSIFY_BIO_RULE +
     // THE NUMBERS OF THE RELATED ONES, not a boolean per title: a long list
     // answered by position goes wrong for every title after one the model
@@ -1556,6 +1577,7 @@ export function classifyReasonSystem(genre: Genre): string {
     `related-prompt${head ? ` (all about ${head})` : ''}:\n` +
     topics.map((t, i) => `${i + 1}. ${t}`).join('\n') +
     '\nAnything else is NOT related.\n' +
+    CLASSIFY_PRODUCT_RULE +
     CLASSIFY_BIO_RULE +
     'When the bio decided it, start the reason with "Bio:". ' +
     'Return STRICT JSON {"items":[{"n":1,"rule":3,"reason":"..."}, ...]} with ONE item PER TITLE, ' +

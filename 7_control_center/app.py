@@ -550,6 +550,11 @@ DEFAULTS = {
         # unfinished links go to the account that has been resting longest,
         # and it rests `rest_minutes` before it can be picked again.
         "drop_limit": 5,
+        # SWITCHED OFF FOR GOOD: an account whose likes TikTok has dropped MORE
+        # than this many times over all its runs is not used again until it is
+        # re-enabled here. Counted by like.py (relay/drops/<profile>.json).
+        # 0 = never.
+        "drop_total_limit": 15,
         "rest_minutes": 60,
         # The words that make a comment ours. Blank uses the dashboard's active
         # products, which is the normal run.
@@ -1054,6 +1059,38 @@ def relay_ledger_set(name: str, **vals: float) -> None:
             pass
 
 
+# ACCOUNTS SWITCHED OFF FOR DROPPED LIKES: like.py counts every like TikTok
+# drops per profile in relay/drops/<profile>.json and marks the profile
+# "disabled" past --drop-total-limit. Read here so a run never starts them.
+LIKER_DROPS_DIR = LIKER_DIR / "relay" / "drops"
+
+
+def liker_disabled() -> dict[str, dict]:
+    """profile name -> {"total": n, "disabled_at": ts} for every switched-off account."""
+    out: dict[str, dict] = {}
+    try:
+        for p in LIKER_DROPS_DIR.glob("*.json"):
+            try:
+                d = json.loads(p.read_text(encoding="utf-8"))
+            except Exception:  # noqa: BLE001
+                continue
+            if isinstance(d, dict) and d.get("disabled"):
+                out[str(d.get("profile") or p.stem)] = d
+    except OSError:
+        pass
+    return out
+
+
+def liker_reenable(name: str) -> bool:
+    """Switch an account back on and start its drop count from zero."""
+    safe = __import__("re").sub(r"[^A-Za-z0-9._-]+", "_", name or "default") or "default"
+    try:
+        (LIKER_DROPS_DIR / f"{safe}.json").unlink()
+        return True
+    except OSError:
+        return False
+
+
 RELAY_SUMMARY_RE = __import__("re").compile(r"^\s*(\d+) liked, (\d+) failed")
 
 
@@ -1118,6 +1155,8 @@ class LikerRelay(Job):
 
     # like.py's exit code for "closed: TikTok was dropping this account's likes".
     DROPPED_EXIT = 4
+    # like.py's exit code for "switched off for good: too many dropped likes overall".
+    DISABLED_EXIT = 5
     # A turn that failed outright rests its account this long, and this many
     # failures in one run take it out of the run.
     FAIL_REST_S = 300
@@ -1297,7 +1336,7 @@ class LikerRelay(Job):
                 del running[name]
                 relay_ledger_set(name, last=time.time())
                 if job.id in warm_jobs and job.summary is not None and job.status != "stopped" \
-                        and job.exit_code != self.DROPPED_EXIT:
+                        and job.exit_code not in (self.DROPPED_EXIT, self.DISABLED_EXIT):
                     # A WARM-UP that got its likes (or ran out of links): the
                     # links it never reached — and the one it was on — go back to
                     # the front of its queue for its ordinary turns.
@@ -1329,7 +1368,7 @@ class LikerRelay(Job):
                 # missed. A turn that printed its summary finished its links: the
                 # account goes straight back into the rotation.
                 if (job.status != "stopped" and job.summary is not None
-                        and job.exit_code not in (None, self.DROPPED_EXIT)):
+                        and job.exit_code not in (None, self.DROPPED_EXIT, self.DISABLED_EXIT)):
                     ok_n, bad_n = job.summary
                     self.write(f"[*] {name} worked its {len(mine)} link(s) ({ok_n} liked, "
                                f"{bad_n} failed) — back in the rotation")
@@ -1342,6 +1381,18 @@ class LikerRelay(Job):
                 # on its next turn; shared: the next account takes them).
                 for u in reversed(back):
                     queues[name].appendleft(u)
+                if job.exit_code == self.DISABLED_EXIT and job.status != "stopped":
+                    # TOO MANY DROPPED LIKES OVERALL: this account is switched off
+                    # for good (until re-enabled). It leaves this run for good, and
+                    # another account takes its place.
+                    dropped.add(name)
+                    replace_pending += 1
+                    self.report.note(f"{name}: TikTok dropped too many of its likes — switched off")
+                    self.write(f"[!] {name}: TikTok has dropped more than {self.s.get('drop_total_limit')} of its "
+                               f"likes in all — switched OFF, not used again until re-enabled; "
+                               + (f"{len(queues[name])} link(s) of its copy are not worked" if own else
+                                  f"{len(back)} of its {len(mine)} link(s) go to the next account"))
+                    continue
                 if job.exit_code == self.DROPPED_EXIT and job.status != "stopped":
                     # TikTok is dropping its likes: rest it, and put the account
                     # that has been resting longest in its place.
@@ -2206,6 +2257,8 @@ def build_liker_for(s: dict, profile: str, all_profiles: list[str],
     cmd += ["--mode", str(s.get("mode", "dom"))]
     if int(s.get("drop_limit", 0) or 0) > 0:
         cmd += ["--drop-limit", str(int(s["drop_limit"]))]
+    if int(s.get("drop_total_limit", 0) or 0) > 0:
+        cmd += ["--drop-total-limit", str(int(s["drop_total_limit"]))]
     if "--progress-marks" not in cmd:
         # The [like-tally] lines behind the Jobs progress bar and hourly report.
         cmd += ["--progress-marks"]
@@ -2736,6 +2789,11 @@ class Handler(BaseHTTPRequestHandler):
             self._json({"logins": liker_logins()})
             return
 
+        if u.path == "/api/liker-disabled":
+            self._json({"disabled": [
+                {"name": n, "total": int(d.get("total", 0) or 0), "at": d.get("disabled_at", 0)}
+                for n, d in sorted(liker_disabled().items())]})
+            return
         if u.path == "/api/phone":
             q = parse_qs(u.query)
             self._json(phone_state((q.get("cdp") or [""])[0]))
@@ -2780,6 +2838,11 @@ class Handler(BaseHTTPRequestHandler):
             body = json.loads(self.rfile.read(length) or b"{}")
         except Exception:  # noqa: BLE001
             self._json({"error": "bad json"}, 400)
+            return
+
+        if u.path == "/api/liker-reenable":
+            name = str(body.get("name") or "").strip()
+            self._json({"ok": liker_reenable(name)})
             return
 
         if u.path == "/api/profile-signin":
@@ -2903,6 +2966,16 @@ class Handler(BaseHTTPRequestHandler):
                     if str(s["liker"].get("source", "dashboard")) != "file":
                         check_selection(s["liker"])
                     names = liker_profiles(s["liker"])
+                    # Accounts switched off for dropped likes are not started.
+                    if int(s["liker"].get("drop_total_limit", 0) or 0) > 0:
+                        off = liker_disabled()
+                        left = [n for n in names if n not in off]
+                        if not left:
+                            raise ValueError(
+                                "Every ticked account has been switched off because TikTok dropped "
+                                "too many of its likes (" + ", ".join(names) + "). Re-enable one "
+                                "under the drop settings, or tick other accounts.")
+                        names = left
                     built = [build_liker_for(s["liker"], n, names) for n in names]
                 except ValueError as e:
                     self._json({"error": str(e)}, 400)

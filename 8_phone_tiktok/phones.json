@@ -8,5 +8,10 @@
   "id": "p3",
   "name": "Phone 3",
   "hw": "RZ8T21TZJSL"
+ },
+ {
+  "id": "p4",
+  "name": "Phone 4",
+  "hw": "R3CN200W1NH"
  }
 ]

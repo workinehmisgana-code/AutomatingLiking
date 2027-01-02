@@ -1,0 +1,10 @@
+# Runtime data: your phones, their queues, logs and screenshots live here, not in the code.
+phones.json
+phones/
+queue/
+plan.json
+.shot.png
+last_failure.png
+__pycache__/
+# adb, downloaded by get_adb.py
+platform-tools/

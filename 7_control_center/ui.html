@@ -736,6 +736,10 @@
           <label class="f"><span>Close an account after this many dropped likes in a row (0 = never)</span>
             <input type="number" id="k_drop_limit" min="0" step="1"
               title="A DROPPED like: the heart was pressed and TikTok did not keep it (checked by reading it back). This many in a row and the account's browser is closed.&#10;&#10;In relay mode (links per account turn above 0) its unfinished links go straight to the ticked account that has not worked for the longest, and the closed account rests for the minutes below before it can be picked again."></label>
+          <label class="f"><span>Switch an account OFF for good after this many dropped likes in all (0 = never)</span>
+            <input type="number" id="k_drop_total_limit" min="0" step="1"
+              title="Counted over every run, not in a row. Once TikTok has dropped MORE than this many of an account's likes, the account is not used again — by any run — until you re-enable it here. Switched-off accounts are listed below."></label>
+          <div id="deadAccounts" style="grid-column:1/-1;font-size:12px"></div>
           <label class="f"><span>Rest a closed account for (minutes)</span>
             <input type="number" id="k_rest_minutes" min="0" step="5"
               title="How long an account closed for dropped likes is left alone before the relay may pick it again. Remembered across runs."></label>
@@ -901,7 +905,7 @@ const FIELDS = {
             category:'k_category', max_links:'k_max_links',
             target:'k_target', users:'k_users', profiles:'k_profiles', at_once:'k_at_once',
             links_per_account:'k_links_per_account', links_per_account_max:'k_links_per_account_max', relay_own_copy:'k_relay_own_copy', warmup_likes:'k_warmup_likes',
-            drop_limit:'k_drop_limit', rest_minutes:'k_rest_minutes',
+            drop_limit:'k_drop_limit', drop_total_limit:'k_drop_total_limit', rest_minutes:'k_rest_minutes',
             keywords:'k_keywords',
             mode:'k_mode', pages:'k_pages', scrolls:'k_scrolls',
             delay:'k_delay', limit:'k_limit',
@@ -1400,6 +1404,26 @@ async function loadProfiles() {
   box.innerHTML = html;
 }
 
+// Accounts switched off for dropped likes, each with a button to switch it back on.
+let DEAD_AT = 0;
+async function loadDead(force) {
+  const box = document.getElementById('deadAccounts');
+  if (!box) return;
+  if (!force && Date.now() - DEAD_AT < 5000) return;
+  DEAD_AT = Date.now();
+  const r = await fetch('/api/liker-disabled').then((x) => x.json()).catch(() => null);
+  const list = (r && r.disabled) || [];
+  box.innerHTML = list.length
+    ? '<b style="color:#f87171">Switched off:</b> ' + list.map((d) =>
+        `${d.name} (${d.total} dropped) <button type="button" onclick="reenableAccount('${d.name.replace(/'/g, "\\'")}')">Re-enable</button>`).join(' · ')
+    : '';
+}
+async function reenableAccount(name) {
+  if (!confirm(`Switch "${name}" back on? Its dropped-like count starts again from zero.`)) return;
+  await api('/api/liker-reenable', { name });
+  loadDead(true);
+}
+
 async function signInProfile() {
   const inp = document.getElementById('signinName');
   const name = (inp.value || '').trim();
@@ -1770,6 +1794,7 @@ async function refresh() {
   if (!s || !s.jobs) return;
   STATE = s;
   loadProfiles();
+  loadDead();
   if (first) {
     first = false;
     // Genres added in the dashboard: every genre dropdown is rebuilt from the

@@ -3,7 +3,7 @@ import { creditsForPlanName } from "./plans";
 import { getProject, type Project } from "./projects";
 import {
   BillingError,
-  providerFor,
+  providersFor,
   type BillingCustomer,
   type BillingOrder,
   type BillingRefund,
@@ -16,7 +16,7 @@ export type CustomerProfile = {
     id: string;
     label: string;
     site: string;
-    provider: "polar" | "lemonsqueezy" | "freemius";
+    provider: "polar" | "lemonsqueezy" | "freemius" | "dodo";
     providerLabel: string;
     tag: string;
     billingReady: boolean;
@@ -90,7 +90,7 @@ const ACTIVE_STATUSES = new Set(["active", "trialing", "on_trial", "past_due", "
 /**
  * Columns every site's `user` table has. The apps agree on all of them except
  * the billing-provider ids: the Polar sites store polarCustomerId /
- * polarSubscriptionId, AcousticText stores lemonCustomerId / lemonSubscriptionId.
+ * polarSubscriptionId, the Dodo sites dodoCustomerId / dodoSubscriptionId, AcousticText stores lemonCustomerId / lemonSubscriptionId.
  *
  * Prisma's default selection asks for every column in its schema, which fails
  * against AcousticText. Listing columns explicitly lets one generated client
@@ -123,16 +123,19 @@ export const USER_SCALARS = {
 async function readProviderCustomerId(
   project: Project,
   userId: string,
+  kind: string,
 ): Promise<string | null> {
-  if (project.provider !== "polar" || !project.databaseUrl) return null;
+  // Dodo sites store dodoCustomerId; a missing column just means "no hint".
+  const column = kind === "polar" ? "polarCustomerId" : kind === "dodo" ? "dodoCustomerId" : null;
+  if (!column || !project.databaseUrl) return null;
   const rows = await withDbRetry(() =>
-    q<{ polarCustomerId: string | null }>(
+    q<Record<string, string | null>>(
       project.databaseUrl!,
-      `SELECT "polarCustomerId" FROM "user" WHERE id = $1`,
+      `SELECT "${column}" AS id FROM "user" WHERE id = $1`,
       [userId],
     ),
   ).catch(() => []);
-  return rows[0]?.polarCustomerId ?? null;
+  return rows[0]?.id ?? null;
 }
 
 export async function loadCustomerProfile(
@@ -144,7 +147,8 @@ export async function loadCustomerProfile(
 
   const email = rawEmail.trim().toLowerCase();
   const errors: CustomerProfile["errors"] = [];
-  const provider = project.billingReady ? providerFor(project) : null;
+  const providers = project.billingReady ? providersFor(project) : [];
+  const provider = providers[0] ?? null;
 
   const summary: CustomerProfile["project"] = {
     id: project.id,
@@ -153,7 +157,7 @@ export async function loadCustomerProfile(
     provider: project.provider,
     providerLabel:
       provider?.label ??
-      { polar: "Polar", lemonsqueezy: "LemonSqueezy", freemius: "Freemius" }[project.provider],
+      { polar: "Polar", lemonsqueezy: "LemonSqueezy", freemius: "Freemius", dodo: "Dodo Payments" }[project.provider],
     tag: project.tag,
     billingReady: project.billingReady,
     databaseReady: project.databaseReady,
@@ -170,16 +174,37 @@ export async function loadCustomerProfile(
     });
   } else {
     try {
-      const customer = await provider.findCustomer({
-        email,
-        customerId: neon?.polarCustomerId ?? null,
-      });
+      // The current provider first; a customer who is not there may have
+      // subscribed through an earlier one (Humlexic: Freemius, then Polar).
+      let customer: BillingCustomer | null = null;
+      let holder = provider;
+      let firstError: unknown = null;
+      for (const candidate of providers) {
+        try {
+          const hint = neon ? await readProviderCustomerId(project, neon.id, candidate.kind) : null;
+          customer = await candidate.findCustomer({ email, customerId: hint });
+        } catch (error) {
+          // A broken earlier provider must not hide a customer found later,
+          // but a broken CURRENT one is still reported if nobody is found.
+          firstError ??= error;
+          continue;
+        }
+        if (customer) {
+          holder = candidate;
+          break;
+        }
+      }
+      if (!customer && firstError) throw firstError;
 
       if (customer) {
+        // Everything below — and every later action — goes to the provider that holds them.
+        summary.provider = holder.kind;
+        summary.providerLabel = holder.label;
+        summary.capabilities = holder.capabilities;
         const [subscriptions, orders, refunds] = await Promise.all([
-          provider.listSubscriptions(customer).catch(() => [] as BillingSubscription[]),
-          provider.listOrders(customer).catch(() => [] as BillingOrder[]),
-          provider.listRefunds(customer).catch(() => [] as BillingRefund[]),
+          holder.listSubscriptions(customer).catch(() => [] as BillingSubscription[]),
+          holder.listOrders(customer).catch(() => [] as BillingOrder[]),
+          holder.listRefunds(customer).catch(() => [] as BillingRefund[]),
         ]);
 
         const activeSubscription =
@@ -242,24 +267,18 @@ export async function loadCustomerProfile(
   return {
     lookupEmail: email,
     project: summary,
-    neon: neon ? stripInternal(neon) : null,
+    neon,
     billing,
     errors,
   };
 }
 
-type NeonInternal = NeonSide & { polarCustomerId: string | null };
-
-function stripInternal(value: NeonInternal): NeonSide {
-  const { polarCustomerId: _ignored, ...rest } = value;
-  return rest;
-}
 
 async function loadNeonSide(
   project: Project,
   email: string,
   errors: CustomerProfile["errors"],
-): Promise<NeonInternal | null> {
+): Promise<NeonSide | null> {
   if (!project.databaseUrl) return null;
 
   const url = project.databaseUrl;
@@ -270,7 +289,7 @@ async function loadNeonSide(
 
     const allocated =
       (user.productId ? project.creditMap[user.productId] : undefined) ??
-      creditsForPlanName(user.subscriptionPlan);
+      creditsForPlanName(user.subscriptionPlan, project.id);
 
     const [agg, counts] = await Promise.all([
       withDbRetry(() =>
@@ -313,7 +332,6 @@ async function loadNeonSide(
       subscriptionPlan: user.subscriptionPlan,
       subscriptionType: user.subscriptionType,
       productId: user.productId,
-      polarCustomerId: await readProviderCustomerId(project, user.id),
       nextResetDate: user.nextResetDate ? new Date(user.nextResetDate).toISOString() : null,
       creditsRemaining: user.credits,
       extraCredits: user.extraCredits,

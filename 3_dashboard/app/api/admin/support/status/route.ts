@@ -1,7 +1,7 @@
 import { supportGuard } from "@/lib/support/auth";
 import { NextResponse } from "next/server";
 import { getProject } from "@/lib/support/projects";
-import { providerFor } from "@/lib/support/providers";
+import { providersFor } from "@/lib/support/providers";
 
 export const dynamic = "force-dynamic";
 export const maxDuration = 180;
@@ -71,11 +71,28 @@ export async function POST(request: Request) {
   const results = await pool(keys, 5, async (key) => {
     const { projectId, email } = unique.get(key)!;
     const project = getProject(projectId);
-    const provider = project ? providerFor(project) : null;
-    if (!provider) return [key, { ...EMPTY, error: "no billing credentials" }] as const;
+    const providers = project ? providersFor(project) : [];
+    if (providers.length === 0) return [key, { ...EMPTY, error: "no billing credentials" }] as const;
 
     try {
-      const customer = await provider.findCustomer({ email });
+      // The current provider, then the project's earlier ones: the customer is
+      // read from whichever holds them.
+      let provider = providers[0];
+      let customer = null as Awaited<ReturnType<typeof provider.findCustomer>>;
+      let firstError: unknown = null;
+      for (const candidate of providers) {
+        try {
+          customer = await candidate.findCustomer({ email });
+        } catch (error) {
+          firstError ??= error;
+          continue;
+        }
+        if (customer) {
+          provider = candidate;
+          break;
+        }
+      }
+      if (!customer && firstError) throw firstError;
       if (!customer) return [key, { ...EMPTY }] as const;
 
       const [orders, subs] = await Promise.all([

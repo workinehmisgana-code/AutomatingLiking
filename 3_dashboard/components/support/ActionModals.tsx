@@ -35,13 +35,15 @@ export function RefundModal({
   // Default on for a full refund — they are getting all their money back, so
   // they should not keep what it bought. Left off for a partial refund, where
   // stripping everything would be disproportionate.
-  const [revokeAccess, setRevokeAccess] = useState(true);
+  // null = not touched: on for a full refund, off for a partial one (ticking it is the admin's call).
+  const [revokeChoice, setRevokeChoice] = useState<boolean | null>(null);
   const [typed, setTyped] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const minorAmount = Math.round(Number(amount) * 100);
   const isFullRefund = minorAmount >= maxRefundable;
+  const revokeAccess = revokeChoice ?? isFullRefund;
   const amountValid =
     Number.isFinite(minorAmount) && minorAmount > 0 && minorAmount <= maxRefundable;
   const ready = amountValid && typed.trim().toUpperCase() === "REFUND" && !busy;
@@ -55,13 +57,14 @@ export function RefundModal({
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           projectId: project.id,
+          provider: project.provider,
           orderId: order.id,
           confirm: order.id,
           amount: minorAmount,
           reason,
           comment: comment.trim() || undefined,
           email: customerEmail,
-          revokeAccess: revokeAccess && isFullRefund,
+          revokeAccess,
         }),
       });
       const data = (await response.json()) as {
@@ -255,56 +258,54 @@ export function RefundModal({
         />
       </div>
 
-      {isFullRefund ? (
-        <div
-          className={cx(
-            "rounded-lg border px-3 py-2.5",
-            revokeAccess ? "border-red-900/60 bg-red-950/30" : "border-ink-700 bg-ink-850",
-          )}
-        >
-          <label className="flex items-start gap-2 text-xs">
-            <input
-              type="checkbox"
-              checked={revokeAccess}
-              onChange={(e) => setRevokeAccess(e.target.checked)}
-              className="mt-0.5 accent-accent"
-            />
-            <span className={revokeAccess ? "text-red-300" : "text-slate-400"}>
-              <span className="font-medium">Revoke all access</span> — take back everything the
-              payment bought.
-            </span>
-          </label>
+      <div
+        className={cx(
+          "rounded-lg border px-3 py-2.5",
+          revokeAccess ? "border-red-900/60 bg-red-950/30" : "border-ink-700 bg-ink-850",
+        )}
+      >
+        <label className="flex items-start gap-2 text-xs">
+          <input
+            type="checkbox"
+            checked={revokeAccess}
+            onChange={(e) => setRevokeChoice(e.target.checked)}
+            className="mt-0.5 accent-accent"
+          />
+          <span className={revokeAccess ? "text-red-300" : "text-slate-400"}>
+            <span className="font-medium">Revoke all access</span> — take back everything the
+            payment bought.
+            {!isFullRefund && (
+              <span className="block text-[11px] font-normal text-slate-500">
+                Only part of the money is going back, and this still removes all access — tick it
+                only if that is what you want.
+              </span>
+            )}
+          </span>
+        </label>
 
-          {revokeAccess && (
-            <ul className="mt-2 space-y-1 pl-6 text-[11px] leading-relaxed text-slate-400">
-              <li>
-                • Subscription cancelled{" "}
-                {project.capabilities?.immediateCancellation
-                  ? "immediately"
-                  : `at period end (${project.providerLabel} allows no sooner)`}
-                , so it stops billing and stops granting access.
-              </li>
-              <li>
-                • Credits zeroed in the {project.label} database, plan cleared, and the word limit
-                dropped back to the free tier. This is what actually gates the product — a refunded
-                customer with credits left can keep using it.
-              </li>
-              {order.supportsBenefitRevocation && (
-                <li>• Entitlement for this order revoked in {project.providerLabel}.</li>
-              )}
-              <li className="text-slate-500">
-                Their account itself is kept. Use Archive &amp; delete to remove it entirely.
-              </li>
-            </ul>
-          )}
-        </div>
-      ) : (
-        <div className="rounded-lg border border-ink-700 bg-ink-850 px-3 py-2.5 text-[11px] leading-relaxed text-slate-400">
-          This is a partial refund, so access is left alone — stripping everything for part of the
-          money back would be disproportionate. Refund the full{" "}
-          {money(maxRefundable, order.currency)} if you want the revoke option, or cancel separately.
-        </div>
-      )}
+        {revokeAccess && (
+          <ul className="mt-2 space-y-1 pl-6 text-[11px] leading-relaxed text-slate-400">
+            <li>
+              • Subscription cancelled{" "}
+              {project.capabilities?.immediateCancellation
+                ? "immediately"
+                : `at period end (${project.providerLabel} allows no sooner)`}
+              , so it stops billing and stops granting access.
+            </li>
+            <li>
+              • Credits zeroed in the {project.label} database, plan cleared, and the word limit
+              dropped back to the free tier. This is what actually gates the product — a refunded
+              customer with credits left can keep using it.
+            </li>
+            {order.supportsBenefitRevocation && (
+              <li>• Entitlement for this order revoked in {project.providerLabel}.</li>
+            )}
+            <li className="text-slate-500">
+              Their account itself is kept. Use Archive &amp; delete to remove it entirely.
+            </li>
+          </ul>
+        )}
+      </div>
 
       <div>
         <label className="label">Type REFUND to confirm</label>
@@ -352,6 +353,7 @@ export function CancelModal({
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           projectId: project.id,
+          provider: project.provider,
           subscriptionId: subscription.id,
           confirm: subscription.id,
           atPeriodEnd: canRevokeNow ? atPeriodEnd : true,

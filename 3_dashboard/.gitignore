@@ -7,3 +7,5 @@ node_modules/
 
 # Verification builds (see distDir in next.config.mjs) — never the dev server's.
 .next-verify/
+
+.vercel

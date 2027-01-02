@@ -125,7 +125,7 @@ export type ProviderCapabilities = {
 };
 
 export interface BillingProvider {
-  kind: "polar" | "lemonsqueezy" | "freemius";
+  kind: "polar" | "lemonsqueezy" | "freemius" | "dodo";
   label: string;
   capabilities: ProviderCapabilities;
 

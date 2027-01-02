@@ -9,13 +9,19 @@
  * project still shows its mail instead of vanishing.
  */
 
-export type ProviderKind = "polar" | "lemonsqueezy" | "freemius";
+export type ProviderKind = "polar" | "lemonsqueezy" | "freemius" | "dodo";
 
 export type ProjectDefinition = {
   id: string;
   label: string;
   site: string;
   provider: ProviderKind;
+  /**
+   * Providers this product used BEFORE `provider`. A customer who subscribed
+   * then is not in the current one, so a lookup that finds nothing there asks
+   * these, in order, and the customer is handled by whichever holds them.
+   */
+  legacyProviders?: ProviderKind[];
   /** Baked in so you only ever need to supply the app password. */
   defaultGmailUser: string;
   /** Tailwind classes for the tag chip — one distinct colour per project. */
@@ -51,7 +57,10 @@ export const PROJECT_DEFINITIONS: ProjectDefinition[] = [
     id: "humlexic",
     label: "Humlexic",
     site: "humlexic.com",
-    provider: "polar",
+    // Merchant of record moved to Dodo Payments.
+    provider: "dodo",
+    // Earlier subscribers bought through Freemius, and before that Polar.
+    legacyProviders: ["freemius", "polar"],
     defaultGmailUser: "humlexic@gmail.com",
     tag: "bg-amber-950/70 text-amber-300 ring-1 ring-amber-900/60",
   },
@@ -73,6 +82,7 @@ export type Project = ProjectDefinition & {
   polar: { token: string; server: "production" | "sandbox"; organizationId: string } | null;
   lemon: { apiKey: string; storeId: string } | null;
   freemius: { token: string; productId: string } | null;
+  dodo: { apiKey: string; environment: "test_mode" | "live_mode" } | null;
   databaseUrl: string | null;
   /** productId → credits granted. Drives the "credits used" figure. */
   creditMap: Record<string, number>;
@@ -161,12 +171,17 @@ function build(definition: ProjectDefinition): Project {
   const polarToken = read(id, "POLAR_ACCESS_TOKEN", isPurify ? "POLAR_ACCESS_TOKEN" : undefined);
   const lemonKey = read(id, "LEMONSQUEEZY_API_KEY");
   const freemiusToken = read(id, "FREEMIUS_API_TOKEN");
+  const dodoKey = read(id, "DODO_PAYMENTS_API_KEY");
   const databaseUrl = read(id, "DATABASE_URL", isPurify ? "DATABASE_URL" : undefined);
 
   const gmail = user && password ? { user: user.toLowerCase(), password, fromName } : null;
 
+  // A provider's credentials are read when it is the product's provider or one
+  // of its earlier ones.
+  const uses = (kind: ProviderKind) => definition.provider === kind || Boolean(definition.legacyProviders?.includes(kind));
+
   const polar =
-    definition.provider === "polar" && polarToken
+    uses("polar") && polarToken
       ? {
           token: polarToken,
           server:
@@ -182,14 +197,30 @@ function build(definition: ProjectDefinition): Project {
       : null;
 
   const lemon =
-    definition.provider === "lemonsqueezy" && lemonKey
+    uses("lemonsqueezy") && lemonKey
       ? { apiKey: lemonKey, storeId: read(id, "LEMONSQUEEZY_STORE_ID") }
       : null;
 
   const freemiusProductId = read(id, "FREEMIUS_PRODUCT_ID");
   const freemius =
-    definition.provider === "freemius" && freemiusToken && freemiusProductId
+    uses("freemius") && freemiusToken && freemiusProductId
       ? { token: freemiusToken, productId: freemiusProductId }
+      : null;
+
+  // Dodo keys are mode-bound (dodo_test_… only works on the test host), so the
+  // mode follows the key unless <PREFIX>_DODO_PAYMENTS_ENVIRONMENT says otherwise.
+  const dodoEnv = read(id, "DODO_PAYMENTS_ENVIRONMENT");
+  const dodo =
+    uses("dodo") && dodoKey
+      ? {
+          apiKey: dodoKey,
+          environment:
+            dodoEnv === "test_mode" || dodoEnv === "live_mode"
+              ? dodoEnv
+              : dodoKey.startsWith("dodo_test_")
+                ? ("test_mode" as const)
+                : ("live_mode" as const),
+        }
       : null;
 
   return {
@@ -198,10 +229,14 @@ function build(definition: ProjectDefinition): Project {
     polar,
     lemon,
     freemius,
+    dodo,
     databaseUrl: databaseUrl || null,
     creditMap: readCreditMap(id),
     active: Boolean(gmail),
-    billingReady: Boolean(polar ?? lemon ?? freemius),
+    // The product's CURRENT provider being configured is what "ready" means.
+    billingReady: Boolean(
+      { polar, lemonsqueezy: lemon, freemius, dodo }[definition.provider],
+    ),
     databaseReady: Boolean(databaseUrl),
   };
 }
@@ -245,6 +280,6 @@ export function projectSummaries(): ProjectSummary[] {
     active: project.active,
     billingReady: project.billingReady,
     databaseReady: project.databaseReady,
-    sandbox: project.polar?.server === "sandbox",
+    sandbox: project.polar?.server === "sandbox" || project.dodo?.environment === "test_mode",
   }));
 }

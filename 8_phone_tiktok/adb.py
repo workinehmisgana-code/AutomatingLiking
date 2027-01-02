@@ -8,11 +8,26 @@ import threading
 import time
 import xml.etree.ElementTree as ET
 
+HERE = os.path.dirname(os.path.abspath(__file__))
+# The copy that get_adb.py puts beside this program, so the folder works on its own.
+LOCAL_ADB = os.path.join(HERE, "platform-tools", "adb.exe")
+# Only a last resort: a copy inside somebody's Android Studio install.
 SDK_ADB = os.path.expandvars(r"%LOCALAPPDATA%\Android\Sdk\platform-tools\adb.exe")
 
 
+def which_adb():
+    """The adb that exists on this machine, or None."""
+    env = os.environ.get("ADB")
+    if env and os.path.exists(env):
+        return env
+    for c in (LOCAL_ADB, shutil.which("adb"), SDK_ADB):
+        if c and os.path.exists(c):
+            return c
+    return None
+
+
 def find_adb():
-    return os.environ.get("ADB") or shutil.which("adb") or SDK_ADB
+    return which_adb() or "adb"
 
 
 def _env():

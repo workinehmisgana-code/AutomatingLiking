@@ -74,7 +74,7 @@ export default function EmailView({
                 ? "bg-accent/20 text-accent"
                 : "bg-ink-850 text-slate-400 hover:bg-ink-800 hover:text-slate-200",
             )}
-            title="Look this address up in Polar + Neon"
+            title="Look this address up in the billing provider + the database"
           >
             {detail.from.address}
             <Search size={10} />

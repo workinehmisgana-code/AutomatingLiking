@@ -475,6 +475,40 @@ DROPPED_EXIT = 4
 _drop_streak = 0
 DROPPED_OUT = False
 
+# --drop-total-limit: the account's dropped likes COUNTED OVER ITS WHOLE LIFE (every run,
+# kept in relay/drops/<profile>.json). Past this many the account is SWITCHED OFF:
+# it is not used again — by this script or the control center — until somebody
+# re-enables it there. Unlike --drop-limit (in a row, then a rest) this never heals
+# by itself. 0 = off.
+DROP_TOTAL_LIMIT = 0
+DISABLED_EXIT = 5
+DISABLED_OUT = False
+DROPS_DIR = Path(__file__).resolve().parent / "relay" / "drops"
+
+
+def _drops_path(profile: str) -> Path:
+    safe = re.sub(r"[^A-Za-z0-9._-]+", "_", profile or "default") or "default"
+    return DROPS_DIR / f"{safe}.json"
+
+
+def drops_read(profile: str) -> dict:
+    try:
+        d = json.loads(_drops_path(profile).read_text(encoding="utf-8"))
+        return d if isinstance(d, dict) else {}
+    except Exception:  # noqa: BLE001 - none yet, or unreadable: nothing counted
+        return {}
+
+
+def drops_write(profile: str, d: dict) -> None:
+    try:
+        p = _drops_path(profile)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        tmp = p.with_suffix(".tmp")
+        tmp.write_text(json.dumps(d, indent=1), encoding="utf-8")
+        tmp.replace(p)
+    except Exception:  # noqa: BLE001 - counting must never break a run
+        pass
+
 
 def clicked_but_not_kept(profile: str, account: str) -> bool:
     """Report a like that was pressed and not kept, and say what it means.
@@ -510,9 +544,30 @@ def clicked_but_not_kept(profile: str, account: str) -> bool:
     working accounts were starving on — their render failures are partly the
     price of these three.
     """
-    global _clicked_nothing, _discard_said, _drop_streak, DROPPED_OUT
+    global _clicked_nothing, _discard_said, _drop_streak, DROPPED_OUT, DISABLED_OUT
     _clicked_nothing += 1
     _drop_streak += 1
+    if DROP_TOTAL_LIMIT > 0 and not DISABLED_OUT:
+        d = drops_read(profile)
+        d["profile"] = profile or "default"
+        d["total"] = int(d.get("total", 0) or 0) + 1
+        d["last"] = time.time()
+        if d["total"] > DROP_TOTAL_LIMIT:
+            d["disabled"] = True
+            d["disabled_at"] = time.time()
+            DISABLED_OUT = True
+            DROPPED_OUT = True
+        drops_write(profile, d)
+        if DISABLED_OUT:
+            print(
+                f"\n  TikTok has now dropped {d['total']} likes from profile '{profile}'"
+                f"{f' (@{account})' if account else ''} (limit {DROP_TOTAL_LIMIT}).\n"
+                "  Switching this account OFF: it will not be used again until it is\n"
+                "  re-enabled in the control center.\n"
+                "[relay-disabled]",
+                flush=True,
+            )
+            return True
     if DROP_LIMIT > 0 and _drop_streak >= DROP_LIMIT:
         if not DROPPED_OUT:
             DROPPED_OUT = True
@@ -3307,6 +3362,11 @@ def main() -> int:
                     help="close this account after this many likes IN A ROW that "
                          "TikTok drops (pressed, not kept) and exit with code 4, so "
                          "the control center can swap in a rested account. 0 = off")
+    ap.add_argument("--drop-total-limit", type=int, default=0,
+                    help="switch this account OFF for good once TikTok has dropped more "
+                         "than this many of its likes over all runs (counted in "
+                         "relay/drops/<profile>.json), exit with code 5, and refuse to "
+                         "start while it is off. Re-enable it in the control center. 0 = off")
     ap.add_argument("--progress-marks", action="store_true",
                     help="print '[relay-video] N url' as each video starts, so the "
                          "control center's relay knows where a stopped account got to, "
@@ -3317,6 +3377,14 @@ def main() -> int:
                          "browser. The control center's account relay uses it to "
                          "share one list between accounts")
     args = ap.parse_args()
+    if args.drop_total_limit > 0:
+        global DROP_TOTAL_LIMIT
+        DROP_TOTAL_LIMIT = args.drop_total_limit
+        off = drops_read(args.profile)
+        if off.get("disabled"):
+            print(f"profile '{args.profile}' is switched off: TikTok dropped {off.get('total', '?')} of its "
+                  f"likes (limit {args.drop_total_limit}). Re-enable it in the control center to use it again.")
+            return DISABLED_EXIT
     # A SECOND BROWSER ON A HELD PROFILE IS NOT A SECOND BROWSER.
     #
     # It starts, it renders TikTok, and it reports the account as signed out,
@@ -4509,4 +4577,4 @@ if __name__ == "__main__":
     _rc = main()
     # Closed because TikTok was dropping this account's likes: a code of its
     # own, so the control center rests it and swaps in another.
-    sys.exit(DROPPED_EXIT if DROPPED_OUT else _rc)
+    sys.exit(DISABLED_EXIT if DISABLED_OUT else (DROPPED_EXIT if DROPPED_OUT else _rc))

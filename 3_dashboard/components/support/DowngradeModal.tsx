@@ -52,7 +52,7 @@ export function DowngradeModal({
     let live = true;
     void (async () => {
       try {
-        const r = await fetch(`/api/admin/support/products?project=${encodeURIComponent(project.id)}`);
+        const r = await fetch(`/api/admin/support/products?project=${encodeURIComponent(project.id)}&provider=${encodeURIComponent(project.provider)}`);
         const d = (await r.json()) as { products?: DowngradeTarget[]; error?: string };
         if (!live) return;
         if (!r.ok) throw new Error(d.error ?? "Could not load plans");
@@ -145,6 +145,7 @@ export function DowngradeModal({
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           projectId: project.id,
+          provider: project.provider,
           email: profile.lookupEmail,
           subscriptionId: subscription.id,
           confirm: subscription.id,

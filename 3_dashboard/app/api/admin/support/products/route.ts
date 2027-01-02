@@ -28,7 +28,7 @@ export async function GET(request: Request) {
   if (!project) {
     return NextResponse.json({ error: "project query param is required" }, { status: 400 });
   }
-  const provider = providerFor(project);
+  const provider = providerFor(project, searchParams.get("provider"));
   if (!provider) {
     return NextResponse.json(
       { error: `${project.label} has no billing credentials configured.` },
@@ -46,7 +46,7 @@ export async function GET(request: Request) {
         amount: p.amount,
         currency: p.currency,
         interval: p.interval,
-        credits: project.creditMap[p.id] ?? creditsForPlanName(p.name.split(/\s+/)[0]) ?? null,
+        credits: project.creditMap[p.id] ?? creditsForPlanName(p.name.split(/\s+/)[0], project.id) ?? null,
       }))
       .sort((a, b) => (a.amount ?? 0) - (b.amount ?? 0));
 

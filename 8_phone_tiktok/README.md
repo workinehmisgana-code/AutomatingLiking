@@ -3,7 +3,13 @@
 Drives the real TikTok app on your Android phone over wireless debugging, the way a
 person uses it: watches videos, likes, saves, reads comments, opens creators' profiles,
 searches, and uploads two videos a day at random times you choose. It controls any number
-of phones from one dashboard, each completely independent. No dependencies beyond Python 3 and adb.
+of phones from one dashboard, each completely independent.
+
+**Standalone.** This folder is a whole program: it reads nothing from the other projects and
+they read nothing from it. It needs only Python 3 (standard library, no `pip install`) and adb.
+If the PC has no adb, the first start downloads Google's platform-tools into
+`platform-tools/` here (`py get_adb.py`). Copy or move the folder anywhere; `phones.json` and
+`phones/` hold your phones' data and go with it.
 
 ## Start
 Double-click **Phone TikTok.bat** (or `py dashboard.py`). The dashboard opens in your
@@ -72,5 +78,5 @@ runs up to 30 minutes after a window closes). Failed posts retry every 5 minutes
 `dashboard.py` server + scheduler host · `ui.html` the dashboard · `scheduler.py` daily plan
 and job runner · `tiktok.py` browsing behaviour · `poster.py` upload flow · `store.py`
 settings, stats, queue · `adb.py` phone control · `human.py` timing and gestures ·
-`cli.py` terminal commands · `phones.json` the list of phones · `phones/<id>/` each phone's
+`cli.py` terminal commands · `get_adb.py` fetches adb into this folder · `phones.json` the list of phones · `phones/<id>/` each phone's
 `settings.json`, `stats.json`, `plan.json`, `activity.log` and `queue/` (created on first use).

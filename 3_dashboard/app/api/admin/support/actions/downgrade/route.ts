@@ -11,6 +11,8 @@ export const maxDuration = 120;
 
 type Body = {
   projectId?: string;
+  /** The provider that holds this customer (the current one, or an earlier one of the project). */
+  provider?: string;
   email?: string;
   subscriptionId?: string;
   /** Plan to move onto. */
@@ -53,7 +55,7 @@ export async function POST(request: Request) {
   const project = body.projectId ? getProject(body.projectId) : null;
   if (!project) return NextResponse.json({ error: "projectId is required" }, { status: 400 });
 
-  const provider = providerFor(project);
+  const provider = providerFor(project, body.provider);
   if (!provider) {
     return NextResponse.json(
       { error: `${project.label} has no billing credentials configured.` },
